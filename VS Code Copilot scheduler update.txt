@@ -1,0 +1,453 @@
+from typing import List, Dict, Optional, Tuple
+from database import get_active_staff, get_availability_for_month, save_schedule, load_schedule_for_month
+from models import Staff, Availability, get_days_in_month, is_weekend, is_weekday
+import inspect
+
+# ---------------------------------------------------------
+# LOAD MODELS
+# ---------------------------------------------------------
+
+
+def load_staff_models() -> List[Staff]:
+    rows = get_active_staff()
+    return [Staff.from_row(r) for r in rows]
+
+
+def staff_matches_fixed_rule(staff: Staff, date_str: str, shift: str) -> bool:
+    """
+    Returns True if the staff has a fixed schedule that matches the date and shift.
+    - date_str is "YYYY-MM-DD"
+    - shift is "morning" or "afternoon"
+    """
+    if not staff.active:
+        return False
+
+    # fixed_schedule flag means this staff should be placed on matching weekday/shift automatically
+    if not getattr(staff, "fixed_schedule", False):
+        return False
+
+    # determine weekday name from date_str
+    from datetime import datetime
+
+    try:
+        d = datetime.fromisoformat(date_str)
+    except Exception:
+        return False
+
+    dow = d.strftime("%A").lower()  # monday, tuesday, ...
+    if not getattr(staff, dow, False):
+        return False
+
+    # respect morning/afternoon preferences: fixed_morning/fixed_afternoon indicate preference,
+    # but fixed_schedule means they must be placed on that day/shift if available.
+    if shift == "morning":
+        # if staff explicitly unavailable for morning (fixed_afternoon but not fixed_morning),
+        # then they don't match morning fixed rule.
+        if getattr(staff, "fixed_afternoon", False) and not getattr(staff, "fixed_morning", False):
+            return False
+    else:  # afternoon
+        if getattr(staff, "fixed_morning", False) and not getattr(staff, "fixed_afternoon", False):
+            return False
+
+    return True
+
+
+def _build_availability_map(year: int, month: int) -> Dict[Tuple[int, str], Availability]:
+    """
+    Returns mapping (staff_id, "YYYY-MM-DD") -> Availability object for that month.
+    """
+    raw = get_availability_for_month(year, month)
+    amap: Dict[Tuple[int, str], Availability] = {}
+    for row in raw:
+        # assume row structure (staff_id, date, code, ...)
+        sid = int(row[0])
+        date = row[1]
+        code = row[2] if len(row) > 2 else row[2]
+        amap[(sid, date)] = Availability(staff_id=sid, date=date, code=code)
+    return amap
+
+
+def generate_month_schedule(year: int, month: int, seasonal_third_slot: bool = False,
+                            use_three_morning: Optional[bool] = None, use_three_afternoon: Optional[bool] = None):
+    """
+    Generate a schedule for the month.
+
+    Backwards-compatible:
+      - seasonal_third_slot: legacy flag (applies to both shifts unless overridden)
+      - use_three_morning / use_three_afternoon: explicit control per shift
+
+    Returns (rows, warnings) where rows is a list of dicts per day:
+      {"date": "YYYY-MM-DD", "morning": [ids...], "afternoon":[ids...]}
+    """
+    morning_three = seasonal_third_slot if use_three_morning is None else bool(use_three_morning)
+    afternoon_three = seasonal_third_slot if use_three_afternoon is None else bool(use_three_afternoon)
+
+    morning_slots = 3 if morning_three else 2
+    afternoon_slots = 3 if afternoon_three else 2
+
+    staff_list = load_staff_models()
+    availability_map = _build_availability_map(year, month)
+    days = get_days_in_month(year, month)
+
+    schedule_rows = []
+    warnings: List[str] = []
+
+    # helper to choose remaining staff for a shift using preference_score and avoiding double-booking same day
+    def choose_candidates(candidates: List[Staff], date: str, shift: str, already_assigned: set, slots: int) -> List[int]:
+        # filter by availability allows_shift
+        avail_candidates = []
+        for s in candidates:
+            if s.id in already_assigned:
+                continue
+            av = availability_map.get((s.id, date))
+            if av:
+                if not av.allows_shift(shift):
+                    continue
+                score = av.preference_score(shift)
+            else:
+                # no explicit availability saved -> derive defaults from staff weekday/shift flags
+                # prefer staff who have the weekday set
+                dow = int(date.split("-")[2])  # use day number
+                # we'll fallback to simpler scoring: prefer fixed_morning/fixed_afternoon and weekday flags
+                # compute basic score
+                score = 1
+                if shift == "morning" and getattr(s, "fixed_morning", False):
+                    score += 1
+                if shift == "afternoon" and getattr(s, "fixed_afternoon", False):
+                    score += 1
+                # prefer staff who list the weekday
+                from datetime import datetime
+                dow_name = datetime.fromisoformat(date).strftime("%A").lower()
+                if getattr(s, dow_name, False):
+                    score += 1
+            avail_candidates.append((score, s))
+
+        # sort by score desc, then by id to be deterministic
+        avail_candidates.sort(key=lambda x: (-x[0], x[1].id))
+        chosen = []
+        for score, s in avail_candidates:
+            if len(chosen) >= slots:
+                break
+            chosen.append(s.id)
+        return chosen
+
+    for date in days:
+        assigned_ids = set()
+        m_assigned: List[int] = []
+        a_assigned: List[int] = []
+
+        # Fixed-schedule staff go first per shift
+        fixed_morning = [s for s in staff_list if staff_matches_fixed_rule(s, date, "morning")]
+        for s in fixed_morning:
+            if len(m_assigned) >= morning_slots:
+                break
+            # check explicit availability if present
+            av = availability_map.get((s.id, date))
+            if av and not av.allows_shift("morning"):
+                warnings.append(f"Fixed staff {s.name} ({s.id}) not available for morning on {date}; skipped")
+                continue
+            if s.id in assigned_ids:
+                continue
+            m_assigned.append(s.id)
+            assigned_ids.add(s.id)
+
+        fixed_afternoon = [s for s in staff_list if staff_matches_fixed_rule(s, date, "afternoon")]
+        for s in fixed_afternoon:
+            if len(a_assigned) >= afternoon_slots:
+                break
+            av = availability_map.get((s.id, date))
+            if av and not av.allows_shift("afternoon"):
+                warnings.append(f"Fixed staff {s.name} ({s.id}) not available for afternoon on {date}; skipped")
+                continue
+            if s.id in assigned_ids:
+                continue
+            a_assigned.append(s.id)
+            assigned_ids.add(s.id)
+
+        # Fill remaining morning slots
+        if len(m_assigned) < morning_slots:
+            remaining = [s for s in staff_list if s.id not in assigned_ids and s.active]
+            chosen = choose_candidates(remaining, date, "morning", assigned_ids, morning_slots - len(m_assigned))
+            for sid in chosen:
+                m_assigned.append(sid)
+                assigned_ids.add(sid)
+
+        # Fill remaining afternoon slots
+        if len(a_assigned) < afternoon_slots:
+            remaining = [s for s in staff_list if s.id not in assigned_ids and s.active]
+            chosen = choose_candidates(remaining, date, "afternoon", assigned_ids, afternoon_slots - len(a_assigned))
+            for sid in chosen:
+                a_assigned.append(sid)
+                assigned_ids.add(sid)
+
+        # If still unfilled, allow reuse of staff already assigned that day (as last resort)
+        def fill_allow_reuse(current_list, slots_left, shift_name):
+            if slots_left <= 0:
+                return []
+            reuse_candidates = [s for s in staff_list if s.active]
+            chosen_reuse = choose_candidates(reuse_candidates, date, shift_name, set(), slots_left)
+            # remove already present IDs
+            out = [sid for sid in chosen_reuse if sid not in current_list]
+            return out[:slots_left]
+
+        if len(m_assigned) < morning_slots:
+            extra = fill_allow_reuse(m_assigned, morning_slots - len(m_assigned), "morning")
+            for sid in extra:
+                m_assigned.append(sid)
+
+        if len(a_assigned) < afternoon_slots:
+            extra = fill_allow_reuse(a_assigned, afternoon_slots - len(a_assigned), "afternoon")
+            for sid in extra:
+                a_assigned.append(sid)
+
+        # Persist if save_schedule appears available; attempt flexible calling
+        try:
+            sig = inspect.signature(save_schedule)
+            params = sig.parameters
+            if len(params) >= 7:
+                # assume signature save_schedule(date, m1, m2, m3, a1, a2, a3)
+                m_slots = m_assigned + [None] * max(0, 3 - len(m_assigned))
+                a_slots = a_assigned + [None] * max(0, 3 - len(a_assigned))
+                save_schedule(date, *(m_slots[0:3] + a_slots[0:3]))
+            else:
+                # assume save_schedule(date, morning_ids, afternoon_ids)
+                save_schedule(date, m_assigned, a_assigned)
+        except Exception:
+            # if saving fails, continue but include warning
+            warnings.append(f"Could not save schedule for {date} (save_schedule call failed)")
+
+        schedule_rows.append({"date": date, "morning": m_assigned, "afternoon": a_assigned})
+
+    # Optionally return the persisted DB rows if load_schedule_for_month is available
+    try:
+        persisted = load_schedule_for_month(year, month)
+        return persisted, warnings
+    except Exception:
+        return schedule_rows, warnings
+```# filepath: c:\Users\matth\Documents\Barn Schedule\Barn Schedule Application\scheduler.py
+from typing import List, Dict, Optional, Tuple
+from database import get_active_staff, get_availability_for_month, save_schedule, load_schedule_for_month
+from models import Staff, Availability, get_days_in_month, is_weekend, is_weekday
+import inspect
+
+# ---------------------------------------------------------
+# LOAD MODELS
+# ---------------------------------------------------------
+
+
+def load_staff_models() -> List[Staff]:
+    rows = get_active_staff()
+    return [Staff.from_row(r) for r in rows]
+
+
+def staff_matches_fixed_rule(staff: Staff, date_str: str, shift: str) -> bool:
+    """
+    Returns True if the staff has a fixed schedule that matches the date and shift.
+    - date_str is "YYYY-MM-DD"
+    - shift is "morning" or "afternoon"
+    """
+    if not staff.active:
+        return False
+
+    # fixed_schedule flag means this staff should be placed on matching weekday/shift automatically
+    if not getattr(staff, "fixed_schedule", False):
+        return False
+
+    # determine weekday name from date_str
+    from datetime import datetime
+
+    try:
+        d = datetime.fromisoformat(date_str)
+    except Exception:
+        return False
+
+    dow = d.strftime("%A").lower()  # monday, tuesday, ...
+    if not getattr(staff, dow, False):
+        return False
+
+    # respect morning/afternoon preferences: fixed_morning/fixed_afternoon indicate preference,
+    # but fixed_schedule means they must be placed on that day/shift if available.
+    if shift == "morning":
+        # if staff explicitly unavailable for morning (fixed_afternoon but not fixed_morning),
+        # then they don't match morning fixed rule.
+        if getattr(staff, "fixed_afternoon", False) and not getattr(staff, "fixed_morning", False):
+            return False
+    else:  # afternoon
+        if getattr(staff, "fixed_morning", False) and not getattr(staff, "fixed_afternoon", False):
+            return False
+
+    return True
+
+
+def _build_availability_map(year: int, month: int) -> Dict[Tuple[int, str], Availability]:
+    """
+    Returns mapping (staff_id, "YYYY-MM-DD") -> Availability object for that month.
+    """
+    raw = get_availability_for_month(year, month)
+    amap: Dict[Tuple[int, str], Availability] = {}
+    for row in raw:
+        # assume row structure (staff_id, date, code, ...)
+        sid = int(row[0])
+        date = row[1]
+        code = row[2] if len(row) > 2 else row[2]
+        amap[(sid, date)] = Availability(staff_id=sid, date=date, code=code)
+    return amap
+
+
+def generate_month_schedule(year: int, month: int, seasonal_third_slot: bool = False,
+                            use_three_morning: Optional[bool] = None, use_three_afternoon: Optional[bool] = None):
+    """
+    Generate a schedule for the month.
+
+    Backwards-compatible:
+      - seasonal_third_slot: legacy flag (applies to both shifts unless overridden)
+      - use_three_morning / use_three_afternoon: explicit control per shift
+
+    Returns (rows, warnings) where rows is a list of dicts per day:
+      {"date": "YYYY-MM-DD", "morning": [ids...], "afternoon":[ids...]}
+    """
+    morning_three = seasonal_third_slot if use_three_morning is None else bool(use_three_morning)
+    afternoon_three = seasonal_third_slot if use_three_afternoon is None else bool(use_three_afternoon)
+
+    morning_slots = 3 if morning_three else 2
+    afternoon_slots = 3 if afternoon_three else 2
+
+    staff_list = load_staff_models()
+    availability_map = _build_availability_map(year, month)
+    days = get_days_in_month(year, month)
+
+    schedule_rows = []
+    warnings: List[str] = []
+
+    # helper to choose remaining staff for a shift using preference_score and avoiding double-booking same day
+    def choose_candidates(candidates: List[Staff], date: str, shift: str, already_assigned: set, slots: int) -> List[int]:
+        # filter by availability allows_shift
+        avail_candidates = []
+        for s in candidates:
+            if s.id in already_assigned:
+                continue
+            av = availability_map.get((s.id, date))
+            if av:
+                if not av.allows_shift(shift):
+                    continue
+                score = av.preference_score(shift)
+            else:
+                # no explicit availability saved -> derive defaults from staff weekday/shift flags
+                # prefer staff who have the weekday set
+                dow = int(date.split("-")[2])  # use day number
+                # we'll fallback to simpler scoring: prefer fixed_morning/fixed_afternoon and weekday flags
+                # compute basic score
+                score = 1
+                if shift == "morning" and getattr(s, "fixed_morning", False):
+                    score += 1
+                if shift == "afternoon" and getattr(s, "fixed_afternoon", False):
+                    score += 1
+                # prefer staff who list the weekday
+                from datetime import datetime
+                dow_name = datetime.fromisoformat(date).strftime("%A").lower()
+                if getattr(s, dow_name, False):
+                    score += 1
+            avail_candidates.append((score, s))
+
+        # sort by score desc, then by id to be deterministic
+        avail_candidates.sort(key=lambda x: (-x[0], x[1].id))
+        chosen = []
+        for score, s in avail_candidates:
+            if len(chosen) >= slots:
+                break
+            chosen.append(s.id)
+        return chosen
+
+    for date in days:
+        assigned_ids = set()
+        m_assigned: List[int] = []
+        a_assigned: List[int] = []
+
+        # Fixed-schedule staff go first per shift
+        fixed_morning = [s for s in staff_list if staff_matches_fixed_rule(s, date, "morning")]
+        for s in fixed_morning:
+            if len(m_assigned) >= morning_slots:
+                break
+            # check explicit availability if present
+            av = availability_map.get((s.id, date))
+            if av and not av.allows_shift("morning"):
+                warnings.append(f"Fixed staff {s.name} ({s.id}) not available for morning on {date}; skipped")
+                continue
+            if s.id in assigned_ids:
+                continue
+            m_assigned.append(s.id)
+            assigned_ids.add(s.id)
+
+        fixed_afternoon = [s for s in staff_list if staff_matches_fixed_rule(s, date, "afternoon")]
+        for s in fixed_afternoon:
+            if len(a_assigned) >= afternoon_slots:
+                break
+            av = availability_map.get((s.id, date))
+            if av and not av.allows_shift("afternoon"):
+                warnings.append(f"Fixed staff {s.name} ({s.id}) not available for afternoon on {date}; skipped")
+                continue
+            if s.id in assigned_ids:
+                continue
+            a_assigned.append(s.id)
+            assigned_ids.add(s.id)
+
+        # Fill remaining morning slots
+        if len(m_assigned) < morning_slots:
+            remaining = [s for s in staff_list if s.id not in assigned_ids and s.active]
+            chosen = choose_candidates(remaining, date, "morning", assigned_ids, morning_slots - len(m_assigned))
+            for sid in chosen:
+                m_assigned.append(sid)
+                assigned_ids.add(sid)
+
+        # Fill remaining afternoon slots
+        if len(a_assigned) < afternoon_slots:
+            remaining = [s for s in staff_list if s.id not in assigned_ids and s.active]
+            chosen = choose_candidates(remaining, date, "afternoon", assigned_ids, afternoon_slots - len(a_assigned))
+            for sid in chosen:
+                a_assigned.append(sid)
+                assigned_ids.add(sid)
+
+        # If still unfilled, allow reuse of staff already assigned that day (as last resort)
+        def fill_allow_reuse(current_list, slots_left, shift_name):
+            if slots_left <= 0:
+                return []
+            reuse_candidates = [s for s in staff_list if s.active]
+            chosen_reuse = choose_candidates(reuse_candidates, date, shift_name, set(), slots_left)
+            # remove already present IDs
+            out = [sid for sid in chosen_reuse if sid not in current_list]
+            return out[:slots_left]
+
+        if len(m_assigned) < morning_slots:
+            extra = fill_allow_reuse(m_assigned, morning_slots - len(m_assigned), "morning")
+            for sid in extra:
+                m_assigned.append(sid)
+
+        if len(a_assigned) < afternoon_slots:
+            extra = fill_allow_reuse(a_assigned, afternoon_slots - len(a_assigned), "afternoon")
+            for sid in extra:
+                a_assigned.append(sid)
+
+        # Persist if save_schedule appears available; attempt flexible calling
+        try:
+            sig = inspect.signature(save_schedule)
+            params = sig.parameters
+            if len(params) >= 7:
+                # assume signature save_schedule(date, m1, m2, m3, a1, a2, a3)
+                m_slots = m_assigned + [None] * max(0, 3 - len(m_assigned))
+                a_slots = a_assigned + [None] * max(0, 3 - len(a_assigned))
+                save_schedule(date, *(m_slots[0:3] + a_slots[0:3]))
+            else:
+                # assume save_schedule(date, morning_ids, afternoon_ids)
+                save_schedule(date, m_assigned, a_assigned)
+        except Exception:
+            # if saving fails, continue but include warning
+            warnings.append(f"Could not save schedule for {date} (save_schedule call failed)")
+
+        schedule_rows.append({"date": date, "morning": m_assigned, "afternoon": a_assigned})
+
+    # Optionally return the persisted DB rows if load_schedule_for_month is available
+    try:
+        persisted = load_schedule_for_month(year, month)
+        return persisted, warnings
+    except Exception:
+        return schedule_rows, warnings

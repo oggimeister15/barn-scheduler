@@ -1,0 +1,266 @@
+import sqlite3
+from pathlib import Path
+import calendar
+
+db_path = Path("barn_schedule.db")
+
+def get_connection():
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+def initialize_database():
+    conn = get_connection()
+    cur = conn.cursor()
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS staff (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            fixed_weekdays INTEGER DEFAULT 0,
+            fixed_weekends INTEGER DEFAULT 0,
+            fixed_morning INTEGER DEFAULT 0,
+            fixed_afternoon INTEGER DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            monday INTEGER DEFAULT 0,
+            tuesday INTEGER DEFAULT 0,
+            wednesday INTEGER DEFAULT 0,
+            thursday INTEGER DEFAULT 0,
+            friday INTEGER DEFAULT 0,
+            saturday INTEGER DEFAULT 0,
+            sunday INTEGER DEFAULT 0
+        );
+    """)
+
+    # Add missing columns if they don't exist
+    cur.execute("PRAGMA table_info(staff)")
+    columns = {row[1] for row in cur.fetchall()}
+    for day in ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]:
+        if day not in columns:
+            cur.execute(f"ALTER TABLE staff ADD COLUMN {day} INTEGER DEFAULT 0")
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS availability (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            staff_id INTEGER NOT NULL,
+            date TEXT NOT NULL,
+            code TEXT NOT NULL,
+            FOREIGN KEY (staff_id) REFERENCES staff(id)
+        );
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS schedule (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            date TEXT NOT NULL,
+            morning_staff1 INTEGER NOT NULL,
+            morning_staff2 INTEGER,
+            morning_staff3 INTEGER,
+            afternoon_staff1 INTEGER NOT NULL,
+            afternoon_staff2 INTEGER,
+            afternoon_staff3 INTEGER,
+            FOREIGN KEY (morning_staff1) REFERENCES staff(id),
+            FOREIGN KEY (morning_staff2) REFERENCES staff(id),
+            FOREIGN KEY (morning_staff3) REFERENCES staff(id),
+            FOREIGN KEY (afternoon_staff1) REFERENCES staff(id),
+            FOREIGN KEY (afternoon_staff2) REFERENCES staff(id),
+            FOREIGN KEY (afternoon_staff3) REFERENCES staff(id)
+        );
+    """)
+
+    conn.commit()
+    conn.close()
+
+# --------------------------
+# STAFF MANAGEMENT
+# --------------------------
+
+def add_staff(name, fixed_weekdays=False, fixed_weekends=False, fixed_morning=False, fixed_afternoon=False, active=True, 
+              monday=False, tuesday=False, wednesday=False, thursday=False, friday=False, saturday=False, sunday=False):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        INSERT INTO staff (name, fixed_weekdays, fixed_weekends, fixed_morning, fixed_afternoon, active,
+                          monday, tuesday, wednesday, thursday, friday, saturday, sunday)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (name, int(fixed_weekdays), int(fixed_weekends), int(fixed_morning), int(fixed_afternoon), int(active),
+          int(monday), int(tuesday), int(wednesday), int(thursday), int(friday), int(saturday), int(sunday)))
+    conn.commit()
+    conn.close()
+
+def update_staff(staff_id, name=None, fixed_weekdays=None, fixed_weekends=None, fixed_morning=None, fixed_afternoon=None, active=None,
+                 monday=None, tuesday=None, wednesday=None, thursday=None, friday=None, saturday=None, sunday=None):
+    conn = get_connection()
+    cur = conn.cursor()
+    fields = []
+    values = []
+
+    if name is not None:
+        fields.append("name = ?")
+        values.append(name)
+    if fixed_weekdays is not None:
+        fields.append("fixed_weekdays = ?")
+        values.append(int(fixed_weekdays))
+    if fixed_weekends is not None:
+        fields.append("fixed_weekends = ?")
+        values.append(int(fixed_weekends))
+    if fixed_morning is not None:
+        fields.append("fixed_morning = ?")
+        values.append(int(fixed_morning))
+    if fixed_afternoon is not None:
+        fields.append("fixed_afternoon = ?")
+        values.append(int(fixed_afternoon))
+    if active is not None:
+        fields.append("active = ?")
+        values.append(int(active))
+    if monday is not None:
+        fields.append("monday = ?")
+        values.append(int(monday))
+    if tuesday is not None:
+        fields.append("tuesday = ?")
+        values.append(int(tuesday))
+    if wednesday is not None:
+        fields.append("wednesday = ?")
+        values.append(int(wednesday))
+    if thursday is not None:
+        fields.append("thursday = ?")
+        values.append(int(thursday))
+    if friday is not None:
+        fields.append("friday = ?")
+        values.append(int(friday))
+    if saturday is not None:
+        fields.append("saturday = ?")
+        values.append(int(saturday))
+    if sunday is not None:
+        fields.append("sunday = ?")
+        values.append(int(sunday))
+
+    if fields:
+        query = f"UPDATE staff SET {', '.join(fields)} WHERE id = ?"
+        values.append(staff_id)
+        cur.execute(query, tuple(values))
+        conn.commit()
+
+    conn.close()
+
+def get_active_staff():
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM staff WHERE active = 1")
+    staff_list = cur.fetchall()
+    conn.close()
+    return staff_list
+
+def get_all_staff():
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT id, name, fixed_weekdays, fixed_weekends, fixed_morning, fixed_afternoon, active,
+               monday, tuesday, wednesday, thursday, friday, saturday, sunday
+        FROM staff
+        ORDER BY name
+    """)
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+def delete_staff(staff_id):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("DELETE FROM staff WHERE id = ?", (staff_id,))
+    conn.commit()
+    conn.close()
+
+# --------------------------
+# AVAILABILITY MANAGEMENT
+# --------------------------
+
+def set_availability(staff_id, date, code):
+    conn = get_connection()
+    cur = conn.cursor()
+    # Remove existing availability for the staff member on that date
+    cur.execute("""
+        DELETE FROM availability WHERE staff_id = ? 
+        AND date = ?
+    """, (staff_id, date))
+    cur.execute("""
+        INSERT OR REPLACE INTO availability (staff_id, date, code)
+        VALUES (?, ?, ?)
+    """, (staff_id, date, code))
+    conn.commit()
+    conn.close()
+
+def get_availability(staff_id, date):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT code FROM availability WHERE staff_id = ? AND date = ?
+    """, (staff_id, date))
+    result = cur.fetchone()
+    conn.close()
+    return result[0] if result else None
+
+def get_availability_for_month(year, month):
+    conn = get_connection()
+    cur = conn.cursor()
+    start_date = f"{year}-{month:02d}-01"
+    last_day = calendar.monthrange(year, month)[1]
+    end_date = f"{year}-{month:02d}-{last_day:02d}"
+    cur.execute("""
+        SELECT staff_id, date, code FROM availability 
+        WHERE date BETWEEN ? AND ?
+    """, (start_date, end_date))
+    results = cur.fetchall()
+    conn.close()
+    return results
+
+# --------------------------
+# SCHEDULE MANAGEMENT
+# --------------------------
+
+def save_schedule(date, morning_staff1, morning_staff2, afternoon_staff1, afternoon_staff2, morning_staff3=None, afternoon_staff3=None):
+    conn = get_connection()
+    cur = conn.cursor()
+    # Remove existing schedule for the date
+    cur.execute("""
+        DELETE FROM schedule WHERE date = ?
+    """, (date,))
+    cur.execute("""
+        INSERT OR REPLACE INTO schedule (date, morning_staff1, morning_staff2, morning_staff3, afternoon_staff1, afternoon_staff2, afternoon_staff3)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, (date, morning_staff1, morning_staff2, morning_staff3, afternoon_staff1, afternoon_staff2, afternoon_staff3))
+    conn.commit()
+    conn.close()
+
+def load_schedule_for_month(year: int, month: int):
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT
+            s.id,
+            s.date,
+            s.morning_staff1,
+            sm1.name AS morning_staff1_name,
+            s.morning_staff2,
+            sm2.name AS morning_staff2_name,
+            s.morning_staff3,
+            sm3.name AS morning_staff3_name,
+            s.afternoon_staff1,
+            sa1.name AS afternoon_staff1_name,
+            s.afternoon_staff2,
+            sa2.name AS afternoon_staff2_name,
+            s.afternoon_staff3,
+            sa3.name AS afternoon_staff3_name
+        FROM schedule s
+        LEFT JOIN staff sm1 ON s.morning_staff1 = sm1.id
+        LEFT JOIN staff sm2 ON s.morning_staff2 = sm2.id
+        LEFT JOIN staff sm3 ON s.morning_staff3 = sm3.id
+        LEFT JOIN staff sa1 ON s.afternoon_staff1 = sa1.id
+        LEFT JOIN staff sa2 ON s.afternoon_staff2 = sa2.id
+        LEFT JOIN staff sa3 ON s.afternoon_staff3 = sa3.id
+        WHERE strftime('%Y', s.date) = ? AND strftime('%m', s.date) = ?
+        ORDER BY s.date
+    """, (str(year), f"{month:02d}"))
+    rows = cur.fetchall()
+    conn.close()
+    return rows

@@ -1,0 +1,1044 @@
+import tkinter as tk
+from tkinter import ttk, messagebox
+from datetime import datetime
+
+import csv
+from tkinter.filedialog import asksaveasfilename
+
+from database import (
+    initialize_database,
+    get_active_staff,
+    get_all_staff,
+    load_schedule_for_month,
+    get_availability_for_month,
+    set_availability,
+)
+from models import Staff
+from scheduler import generate_month_schedule
+
+
+# --------------------------
+# MAIN APPLICATION CLASS
+# --------------------------
+
+class BarnSchedulerApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("Barn Scheduler Pro")
+        self.geometry("1200x700")
+        self.pages = {}
+
+        self._build_layout()
+        self._create_pages()
+        self.show_page("Dashboard")
+        initialize_database()
+
+    def get_active_staff_names(self):
+        return [row[1] for row in get_active_staff()]
+
+    def get_staff_id_by_name(self, name):
+        for staff_id, staff_name, *rest in get_all_staff():
+            if staff_name == name:
+                return staff_id
+        return None
+
+    def get_availability_for_staff_month(self, staff_id, year, month):
+        raws = get_availability_for_month(year, month)
+        return {date: code for sid, date, code in raws if sid == staff_id}
+
+    def _build_layout(self):
+        self.sidebar = tk.Frame(self, bg="#2f3b52", width=220)
+        self.sidebar.pack(side="left", fill="y")
+
+        right = tk.Frame(self, bg="#f5f5f5")
+        right.pack(side="right", fill="both", expand=True)
+
+        self.header = tk.Frame(right, bg="#ffffff", height=60)
+        self.header.pack(side="top", fill="x")
+
+        self.header_label = tk.Label(
+            self.header,
+            text="Barn Scheduler Pro",
+            font=("Segoe UI", 16, "bold"),
+            bg="#ffffff",
+            fg="#333333",
+        )
+        self.header_label.pack(side="left", padx=20, pady=10)
+
+        self.content = tk.Frame(right, bg="#f5f5f5")
+        self.content.pack(side="top", fill="both", expand=True)
+
+        btn_cfg = {
+            "bg": "#2f3b52",
+            "fg": "#ffffff",
+            "activebackground": "#3f4b68",
+            "activeforeground": "#ffffff",
+            "bd": 0,
+            "font": ("Segoe UI", 11),
+            "anchor": "w",
+            "padx": 20,
+            "pady": 10,
+        }
+
+        tk.Button(self.sidebar, text="Dashboard", command=lambda: self.show_page("Dashboard"), **btn_cfg).pack(fill="x")
+        tk.Button(self.sidebar, text="Staff", command=lambda: self.show_page("Staff"), **btn_cfg).pack(fill="x")
+        tk.Button(self.sidebar, text="Availability", command=lambda: self.show_page("Availability"), **btn_cfg).pack(fill="x")
+        tk.Button(self.sidebar, text="Schedule", command=lambda: self.show_page("Schedule"), **btn_cfg).pack(fill="x")
+        tk.Button(self.sidebar, text="Generate", command=lambda: self.show_page("Generate"), **btn_cfg).pack(fill="x")
+        tk.Button(self.sidebar, text="Edit Schedule", command=lambda: self.show_page("Edit Schedule"), **btn_cfg).pack(fill="x")
+
+    def _create_pages(self):
+        self.pages["Dashboard"] = DashboardPage(self.content, self)
+        self.pages["Staff"] = StaffPage(self.content, self)
+        self.pages["Availability"] = AvailabilityPage(self.content, self)
+        self.pages["Schedule"] = SchedulePage(self.content, self)
+        self.pages["Generate"] = GeneratePage(self.content, self)
+        self.pages["Edit Schedule"] = EditSchedulePage(self.content, self)
+
+        for page in self.pages.values():
+            page.frame.place(relx=0, rely=0, relwidth=1, relheight=1)
+
+    def show_page(self, name: str):
+        page = self.pages.get(name)
+        if page:
+            self.header_label.config(text=f"Barn Scheduler Pro — {name}")
+            page.frame.lift()
+            if hasattr(page, "on_show"):
+                page.on_show()
+
+
+# --------------------------
+# DASHBOARD PAGE
+# --------------------------
+
+class DashboardPage:
+    def __init__(self, parent, app: BarnSchedulerApp):
+        self.app = app
+        self.frame = tk.Frame(parent, bg="#f5f5f5")
+
+        label = tk.Label(
+            self.frame,
+            text="Welcome to Barn Scheduler Pro",
+            font=("Segoe UI", 18, "bold"),
+            bg="#f5f5f5",
+            fg="#333333",
+        )
+        label.pack(pady=40)
+
+        info = tk.Label(
+            self.frame,
+            text="Use the sidebar to manage staff, availability, and generate monthly schedules.",
+            font=("Segoe UI", 12),
+            bg="#f5f5f5",
+            fg="#555555",
+        )
+        info.pack()
+
+
+# --------------------------
+# STAFF PAGE
+# --------------------------
+
+class StaffPage:
+    def __init__(self, parent, app: BarnSchedulerApp):
+        self.app = app
+        self.frame = tk.Frame(parent, bg="#f5f5f5")
+
+        label = tk.Label(
+            self.frame,
+            text="Staff Management",
+            font=("Segoe UI", 14, "bold"),
+            bg="#f5f5f5",
+            fg="#333333",
+        )
+        label.pack(pady=20)
+
+        form = tk.Frame(self.frame, bg="#f5f5f5")
+        form.pack(pady=20)
+
+        tk.Label(form, text="Name:", bg="#f5f5f5").grid(row=0, column=0, sticky="w")
+        self.name_entry = tk.Entry(form)
+        self.name_entry.grid(row=0, column=1, padx=10, pady=5)
+
+        self.fixed_weekdays_var = tk.BooleanVar()
+        self.fixed_weekends_var = tk.BooleanVar()
+        self.morning_only_var = tk.BooleanVar()
+        self.afternoon_only_var = tk.BooleanVar()
+        self.active_var = tk.BooleanVar(value=True)
+        self.inactive_var = tk.BooleanVar(value=False)
+        self.weekday_vars = {
+            "Mon": tk.BooleanVar(),
+            "Tue": tk.BooleanVar(),
+            "Wed": tk.BooleanVar(),
+            "Thu": tk.BooleanVar(),
+            "Fri": tk.BooleanVar(),
+            "Sat": tk.BooleanVar(),
+            "Sun": tk.BooleanVar(),
+        }
+        for i, day in enumerate(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]):
+            tk.Checkbutton(form, text=day, variable=self.weekday_vars[day], bg="#f5f5f5").grid(
+                row=5 + i // 4, column=i % 4, sticky="w"
+            )
+
+        tk.Checkbutton(
+            form,
+            text="Fixed Weekdays",
+            variable=self.fixed_weekdays_var,
+            bg="#f5f5f5",
+        ).grid(row=1, column=0, sticky="w")
+
+        tk.Checkbutton(
+            form,
+            text="Fixed Weekends",
+            variable=self.fixed_weekends_var,
+            bg="#f5f5f5",
+        ).grid(row=1, column=1, sticky="w")
+
+        tk.Checkbutton(
+            form,
+            text="Morning Only",
+            variable=self.morning_only_var,
+            bg="#f5f5f5",
+        ).grid(row=2, column=0, sticky="w")
+
+        tk.Checkbutton(
+            form,
+            text="Afternoon Only",
+            variable=self.afternoon_only_var,
+            bg="#f5f5f5",
+        ).grid(row=2, column=1, sticky="w")
+
+        tk.Checkbutton(
+            form,
+            text="Active",
+            variable=self.active_var,
+            command=self._set_active_state,
+            bg="#f5f5f5",
+        ).grid(row=3, column=0, sticky="w")
+
+        tk.Checkbutton(
+            form,
+            text="Inactive",
+            variable=self.inactive_var,
+            command=self._set_inactive_state,
+            bg="#f5f5f5",
+        ).grid(row=3, column=1, sticky="w")
+
+        btns = tk.Frame(form, bg="#f5f5f5")
+        btns.grid(row=7, column=0, columnspan=2, pady=10, sticky="w")
+
+        tk.Button(btns, text="Add Staff", command=self.add_staff).pack(side="left", padx=5)
+        tk.Button(btns, text="Edit Selected", command=self.edit_selected_staff).pack(side="left", padx=5)
+        tk.Button(btns, text="Delete Selected", command=self.delete_selected_staff).pack(side="left", padx=5)
+        tk.Button(btns, text="Clear Form", command=self.clear_form).pack(side="left", padx=5)
+
+        self.tree = ttk.Treeview(
+            self.frame,
+            columns=("id", "name", "fixed_weekdays", "fixed_weekends", "fixed_morning", "fixed_afternoon", "active"),
+            show="headings",
+        )
+        for col in self.tree["columns"]:
+            self.tree.heading(col, text=col.replace("_", " ").title())
+            self.tree.column(col, width=120, anchor="center")
+        self.tree.pack(fill="both", expand=True, padx=20, pady=20)
+        self.tree.column("id", width=50, anchor="center")
+        self.tree.bind("<<TreeviewSelect>>", self.on_select_staff)
+
+    def _set_active_state(self):
+        if self.active_var.get():
+            self.inactive_var.set(False)
+        else:
+            self.inactive_var.set(True)
+
+    def _set_inactive_state(self):
+        if self.inactive_var.get():
+            self.active_var.set(False)
+        else:
+            self.active_var.set(True)
+
+    def on_show(self):
+        self.refresh_staff_list()
+
+    def load_staff_list(self):
+        staff_rows = get_all_staff()
+        return [Staff.from_row(row) for row in staff_rows]
+
+    def add_staff(self):
+        name = self.name_entry.get().strip()
+        if not name:
+            messagebox.showerror("Input Error", "Name cannot be empty.")
+            return
+
+        fixed_weekdays = self.fixed_weekdays_var.get()
+        fixed_weekends = self.fixed_weekends_var.get()
+        fixed_morning = self.morning_only_var.get()
+        fixed_afternoon = self.afternoon_only_var.get()
+        weekday_flags = {
+            "monday": self.weekday_vars["Mon"].get(),
+            "tuesday": self.weekday_vars["Tue"].get(),
+            "wednesday": self.weekday_vars["Wed"].get(),
+            "thursday": self.weekday_vars["Thu"].get(),
+            "friday": self.weekday_vars["Fri"].get(),
+            "saturday": self.weekday_vars["Sat"].get(),
+            "sunday": self.weekday_vars["Sun"].get(),
+        }
+        active = self.active_var.get()
+
+        from database import add_staff as db_add_staff
+        db_add_staff(
+            name,
+            fixed_weekdays,
+            fixed_weekends,
+            fixed_morning,
+            fixed_afternoon,
+            active,
+            **weekday_flags,
+        )
+
+        messagebox.showinfo("Success", f"Staff '{name}' added successfully.")
+        self.refresh_staff_list()
+        self.clear_form()
+
+    def edit_selected_staff(self):
+        selected = self.tree.selection()
+        if not selected:
+            messagebox.showerror("Selection Error", "No staff selected for update.")
+            return
+
+        staff_id = int(self.tree.item(selected[0])["values"][0])
+        name = self.name_entry.get().strip()
+        if not name:
+            messagebox.showerror("Input Error", "Name cannot be empty.")
+            return
+
+        fixed_weekdays = self.fixed_weekdays_var.get()
+        fixed_weekends = self.fixed_weekends_var.get()
+        fixed_morning = self.morning_only_var.get()
+        fixed_afternoon = self.afternoon_only_var.get()
+        weekday_flags = {
+            "monday": self.weekday_vars["Mon"].get(),
+            "tuesday": self.weekday_vars["Tue"].get(),
+            "wednesday": self.weekday_vars["Wed"].get(),
+            "thursday": self.weekday_vars["Thu"].get(),
+            "friday": self.weekday_vars["Fri"].get(),
+            "saturday": self.weekday_vars["Sat"].get(),
+            "sunday": self.weekday_vars["Sun"].get(),
+        }
+        active = self.active_var.get()
+
+        from database import update_staff as db_update_staff
+        db_update_staff(
+            staff_id,
+            name,
+            fixed_weekdays,
+            fixed_weekends,
+            fixed_morning,
+            fixed_afternoon,
+            active,
+            **weekday_flags,
+        )
+
+        messagebox.showinfo("Success", f"Staff '{name}' updated successfully.")
+        self.refresh_staff_list()
+        self.clear_form()
+
+    def on_select_staff(self, event):
+        selected = self.tree.selection()
+        if not selected:
+            return
+
+        staff_id = int(self.tree.item(selected[0])["values"][0])
+        staff_list = self.load_staff_list()
+        staff = next((s for s in staff_list if s.id == staff_id), None)
+        if not staff:
+            return
+
+        self.name_entry.delete(0, "end")
+        self.name_entry.insert(0, staff.name)
+        self.weekday_vars["Mon"].set(getattr(staff, "monday", False))
+        self.weekday_vars["Tue"].set(getattr(staff, "tuesday", False))
+        self.weekday_vars["Wed"].set(getattr(staff, "wednesday", False))
+        self.weekday_vars["Thu"].set(getattr(staff, "thursday", False))
+        self.weekday_vars["Fri"].set(getattr(staff, "friday", False))
+        self.weekday_vars["Sat"].set(getattr(staff, "saturday", False))
+        self.weekday_vars["Sun"].set(getattr(staff, "sunday", False))
+        self.fixed_weekdays_var.set(staff.fixed_weekdays)
+        self.fixed_weekends_var.set(staff.fixed_weekends)
+        self.morning_only_var.set(staff.fixed_morning)
+        self.afternoon_only_var.set(staff.fixed_afternoon)
+        self.active_var.set(staff.active)
+        self.inactive_var.set(not staff.active)
+
+    def refresh_staff_list(self):
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+
+        staff_list = self.load_staff_list()
+        for staff in staff_list:
+            self.tree.insert(
+                "",
+                "end",
+                values=(
+                    staff.id,
+                    staff.name,
+                    int(staff.fixed_weekdays),
+                    int(staff.fixed_weekends),
+                    int(staff.fixed_morning),
+                    int(staff.fixed_afternoon),
+                    int(staff.active),
+                ),
+            )
+
+    def delete_selected_staff(self):
+        selected = self.tree.selection()
+        if not selected:
+            messagebox.showerror("Selection Error", "No staff selected for deletion.")
+            return
+
+        staff_id = int(self.tree.item(selected[0])["values"][0])
+        from database import delete_staff as db_delete_staff
+
+        db_delete_staff(staff_id)
+        messagebox.showinfo("Success", f"Staff ID '{staff_id}' deleted successfully.")
+        self.refresh_staff_list()
+
+    def clear_form(self):
+        self.name_entry.delete(0, "end")
+        self.fixed_weekdays_var.set(False)
+        self.fixed_weekends_var.set(False)
+        self.morning_only_var.set(False)
+        self.afternoon_only_var.set(False)
+        self.active_var.set(True)
+        self.inactive_var.set(False)
+        for var in self.weekday_vars.values():
+            var.set(False)
+
+# --------------------------
+# AVAILABILITY PAGE
+# --------------------------
+
+class AvailabilityPage:
+    def __init__(self, parent, app: BarnSchedulerApp):
+        self.app = app
+        self.frame = tk.Frame(parent, bg="#f5f5f5")
+
+        label = tk.Label(
+            self.frame,
+            text="Availability Management",
+            font=("Segoe UI", 14, "bold"),
+            bg="#f5f5f5",
+            fg="#333333",
+        )
+        label.pack(pady=20)
+
+        top = tk.Frame(self.frame, bg="#f5f5f5")
+        top.pack(side="top", fill="x", pady=10, padx=20)
+
+        tk.Label(top, text="Year:", bg="#f5f5f5").pack(side="left", padx=5)
+        self.year_var = tk.StringVar(value=str(datetime.now().year))
+        tk.Entry(top, textvariable=self.year_var, width=6).pack(side="left")
+
+        tk.Label(top, text="Month:", bg="#f5f5f5").pack(side="left", padx=5)
+        self.month_var = tk.StringVar(value=str(datetime.now().month))
+        tk.Entry(top, textvariable=self.month_var, width=4).pack(side="left")
+
+        tk.Button(top, text="Load Month", command=self.load_month_availability).pack(side="left", padx=10)
+
+        tk.Label(top, text="Staff:", bg="#f5f5f5").pack(side="left", padx=5)
+        self.staff_var = tk.StringVar()
+        self.staff_combo = ttk.Combobox(top, textvariable=self.staff_var, state="readonly", width=20)
+        self.staff_combo.pack(side="left", padx=5)
+        self.staff_combo.bind("<<ComboboxSelected>>", self.on_staff_selected)
+
+        calendar_frame = tk.Frame(self.frame, bg="#f5f5f5")
+        calendar_frame.pack(fill="both", expand=True, padx=20, pady=10)
+
+        self.calendar_buttons = {}
+        self.availability_data = {}
+        self.staff_ids = {}
+
+        days_header = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        for col, day in enumerate(days_header):
+            tk.Label(calendar_frame, text=day, font=("Segoe UI", 10, "bold"), bg="#f5f5f5").grid(row=0, column=col, padx=5, pady=5)
+
+        for row in range(1, 7):
+            for col in range(7):
+                btn = tk.Button(
+                    calendar_frame,
+                    text="",
+                    width=12,
+                    height=4,
+                    bg="#e8e8e8",
+                    relief="raised",
+                    font=("Segoe UI", 9),
+                )
+                btn.grid(row=row, column=col, padx=2, pady=2, sticky="nsew")
+                day_index = (row - 1) * 7 + col
+                self.calendar_buttons[day_index] = btn
+
+        legend = tk.Frame(self.frame, bg="#f5f5f5")
+        legend.pack(fill="x", padx=20, pady=10)
+
+        tk.Label(legend, text="Codes:", font=("Segoe UI", 10, "bold"), bg="#f5f5f5").pack(side="left")
+        codes = [
+            "AM (Available Morning)",
+            "AE (Available Afternoon)",
+            "AA (Available All)",
+            "UM (Unavailable Morning)",
+            "UE (Unavailable Afternoon)",
+            "UA (Unavailable All)",
+            "OFF (Day Off)",
+        ]
+        for code in codes:
+            tk.Label(legend, text=code, font=("Segoe UI", 9), bg="#f5f5f5", fg="#555555").pack(side="left", padx=10)
+
+    def on_show(self):
+        self.refresh_staff_combo()
+
+    def refresh_staff_combo(self):
+        staff_list = self.load_staff_list()
+        staff_names = [s.name for s in staff_list]
+        self.staff_combo["values"] = staff_names
+        self.staff_ids = {s.name: s.id for s in staff_list}
+
+    def load_staff_list(self):
+        staff_rows = get_all_staff()
+        return [Staff.from_row(row) for row in staff_rows]
+
+    def load_month_availability(self):
+        try:
+            year = int(self.year_var.get())
+            month = int(self.month_var.get())
+        except ValueError:
+            messagebox.showerror("Invalid input", "Year and month must be integers.")
+            return
+
+        if not self.staff_var.get():
+            messagebox.showerror("Selection Error", "Please select a staff member.")
+            return
+
+        staff_name = self.staff_var.get()
+        self.selected_staff = next((s for s in self.load_staff_list() if s.name == staff_name), None)
+        if not self.selected_staff:
+            messagebox.showerror("Selection Error", "Selected staff member not found.")
+            return
+
+        raw_availability = get_availability_for_month(year, month)
+        self.availability_data = {}
+
+        for row in raw_availability:
+            sid, date, code = row[0], row[1], row[2]
+            if sid == self.selected_staff.id:
+                day = int(date.split("-")[2])
+                self.availability_data[day] = code
+
+        self.refresh_calendar(year, month)
+
+    def default_code_for_day(self, staff: Staff, year: int, month: int, day: int) -> str:
+        import calendar
+        
+        dow = calendar.weekday(year, month, day)  # Mon=0, Sun=6
+        dow_names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+        
+        if not getattr(staff, dow_names[dow], False):
+            return "UA"
+        
+        if staff.fixed_morning and not staff.fixed_afternoon:
+            return "AM"
+        if staff.fixed_afternoon and not staff.fixed_morning:
+            return "AE"
+        
+        return "AA"
+
+    def refresh_calendar(self, year, month):
+        import calendar
+
+        cal = calendar.Calendar(firstweekday=6).monthdayscalendar(year, month)
+        code_colors = {
+            "AM": "#90EE90",
+            "AE": "#87CEEB",
+            "AA": "#FFD700",
+            "UM": "#FFB6C6",
+            "UE": "#FFB6C6",
+            "UA": "#FF6B6B",
+            "OFF": "#D3D3D3",
+            None: "#e8e8e8",
+        }
+
+        day_index = 0
+        for week in cal:
+            for day in week:
+                button = self.calendar_buttons[day_index]
+                if day == 0:
+                    button.config(text="", bg="#f5f5f5", state="disabled", relief="flat")
+                else:
+                    code = self.availability_data.get(day)
+                    if code is None and self.selected_staff:
+                        code = self.default_code_for_day(self.selected_staff, year, month, day)
+                    color = code_colors.get(code, "#e8e8e8")
+                    button.config(
+                        text=f"{day}\n{code or '—'}",
+                        bg=color,
+                        state="normal",
+                        relief="raised",
+                    )
+                    button.bind("<Button-1>", lambda e, d=day: self.cycle_availability_by_day(d))
+                day_index += 1
+                
+        for idx in range(day_index, len(self.calendar_buttons)):
+            btn = self.calendar_buttons[idx]
+            btn.config(text="", bg="#f5f5f5", state="disabled", relief="flat")
+            btn.unbind("<Button-1>")
+
+    def cycle_availability_by_day(self, day):
+        if not self.staff_var.get():
+            messagebox.showerror("Selection Error", "Please select a staff member first.")
+            return
+
+        try:
+            year = int(self.year_var.get())
+            month = int(self.month_var.get())
+        except ValueError:
+            messagebox.showerror("Invalid input", "Year and month must be integers.")
+            return
+
+        staff_name = self.staff_var.get()
+        staff_id = self.staff_ids[staff_name]
+        date_str = f"{year}-{month:02d}-{day:02d}"
+
+        codes = ["AM", "AE", "AA", "UM", "UE", "UA", "OFF"]
+        current_code = self.availability_data.get(day)
+        next_index = (codes.index(current_code) + 1) % len(codes) if current_code in codes else 0
+        new_code = codes[next_index]
+
+        set_availability(staff_id, date_str, new_code)
+        self.availability_data[day] = new_code
+
+        self.refresh_calendar(year, month)
+
+    def on_staff_selected(self, event):
+        self.load_month_availability()
+
+
+# --------------------------
+# SCHEDULE VIEW PAGE
+# --------------------------
+
+class SchedulePage:
+    def __init__(self, parent, app: BarnSchedulerApp):
+        self.app = app
+        self.frame = tk.Frame(parent, bg="#f5f5f5")
+
+        top = tk.Frame(self.frame, bg="#f5f5f5")
+        top.pack(side="top", fill="x", pady=10)
+
+        tk.Label(top, text="Year:", bg="#f5f5f5").pack(side="left", padx=5)
+        self.year_var = tk.StringVar(value=str(datetime.now().year))
+        tk.Entry(top, textvariable=self.year_var, width=6).pack(side="left")
+
+        tk.Label(top, text="Month:", bg="#f5f5f5").pack(side="left", padx=5)
+        self.month_var = tk.StringVar(value=str(datetime.now().month))
+        tk.Entry(top, textvariable=self.month_var, width=4).pack(side="left")
+
+        tk.Button(top, text="Load Schedule", command=self.load_schedule).pack(side="left", padx=10)
+
+        self.tree = ttk.Treeview(
+            self.frame,
+            columns=("date", "m1", "m2", "m3", "a1", "a2", "a3"),
+            show="headings",
+        )
+        for col, text in [
+            ("date", "Date"),
+            ("m1", "Morning 1"),
+            ("m2", "Morning 2"),
+            ("m3", "Morning 3"),
+            ("a1", "Afternoon 1"),
+            ("a2", "Afternoon 2"),
+            ("a3", "Afternoon 3"),
+        ]:
+            self.tree.heading(col, text=text)
+            self.tree.column(col, width=120, anchor="center")
+        self.tree.pack(fill="both", expand=True, pady=10)
+
+    def on_show(self):
+        self.load_schedule()
+
+    def load_schedule(self):
+        try:
+            year = int(self.year_var.get())
+            month = int(self.month_var.get())
+        except ValueError:
+            messagebox.showerror("Invalid input", "Year and month must be integers.")
+            return
+
+        rows = load_schedule_for_month(year, month)
+        self.tree.delete(*self.tree.get_children())
+
+        for row in rows:
+            # row indices:
+            # 0: schedule_id
+            # 1: date
+            # 2: m1_id, 3: m1_name
+            # 4: m2_id, 5: m2_name
+            # 6: m3_id, 7: m3_name
+            # 8: a1_id, 9: a1_name
+            # 10: a2_id, 11: a2_name
+            # 12: a3_id, 13: a3_name
+            date = row[1]
+            m1 = row[3] or "—"
+            m2 = row[5] or "—"
+            m3 = row[7] or "—"
+            a1 = row[9] or "—"
+            a2 = row[11] or "—"
+            a3 = row[13] or "—"
+            self.tree.insert("", "end", values=(date, m1, m2, m3, a1, a2, a3))
+
+
+# --------------------------
+# GENERATE SCHEDULE PAGE
+# --------------------------
+
+class GeneratePage:
+    def __init__(self, parent, app: BarnSchedulerApp):
+        self.app = app
+        self.frame = tk.Frame(parent, bg="#f5f5f5")
+
+        top = tk.Frame(self.frame, bg="#f5f5f5")
+        top.pack(side="top", fill="x", pady=20)
+
+        tk.Label(top, text="Year:", bg="#f5f5f5").pack(side="left", padx=5)
+        self.year_var = tk.StringVar(value=str(datetime.now().year))
+        tk.Entry(top, textvariable=self.year_var, width=6).pack(side="left")
+
+        tk.Label(top, text="Month:", bg="#f5f5f5").pack(side="left", padx=5)
+        self.month_var = tk.StringVar(value=str(datetime.now().month))
+        tk.Entry(top, textvariable=self.month_var, width=4).pack(side="left")
+
+        self.morning_three_var = tk.BooleanVar(value=False)
+        self.afternoon_three_var = tk.BooleanVar(value=False)
+
+        tk.Checkbutton(
+            top,
+            text="Use 3 staff for morning",
+            variable=self.morning_three_var,
+            bg="#f5f5f5",
+        ).pack(side="left", padx=10)
+
+        tk.Checkbutton(
+            top,
+            text="Use 3 staff for afternoon",
+            variable=self.afternoon_three_var,
+            bg="#f5f5f5",
+        ).pack(side="left", padx=10)
+
+        tk.Button(top, text="Generate Schedule", command=self.generate_schedule).pack(side="left", padx=10)
+        tk.Button(top, text="Load Calendar", command=self.load_calendar).pack(side="left", padx=10)
+        tk.Button(top, text="Export CSV", command=self.export_csv).pack(side="left", padx=10)
+
+        self.calendar_frame = tk.Frame(self.frame, bg="#f5f5f5")
+        self.calendar_frame.pack(fill="both", expand=True, padx=20, pady=10)
+        self.calendar_cells = {}
+        self._build_generate_calendar_grid()
+        self.output = tk.Text(self.frame, height=15, bg="#ffffff", fg="#333333")
+        self.output.pack(fill="both", expand=True, padx=20, pady=10)
+
+    def _build_generate_calendar_grid(self):
+        days_header = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        for col, day in enumerate(days_header):
+            tk.Label(
+                self.calendar_frame,
+                text=day,
+                font=("Segoe UI", 10, "bold"),
+                bg="#f5f5f5",
+            ).grid(row=0, column=col, padx=2, pady=2)
+
+        for week in range(1, 7):
+            for col in range(7):
+                lbl = tk.Label(
+                    self.calendar_frame,
+                    text="",
+                    anchor="nw",
+                    justify="left",
+                    bg="#ffffff",
+                    relief="groove",
+                    borderwidth=1,
+                    width=22,
+                    height=9,
+                    padx=4,
+                    pady=4,
+                    font=("Segoe UI", 9),
+                    wraplength=180,
+                )
+                lbl.grid(row=week, column=col, sticky="nsew", padx=1, pady=1)
+                self.calendar_cells[(week - 1, col)] = lbl
+
+    def load_calendar(self):
+        try:
+            year = int(self.year_var.get())
+            month = int(self.month_var.get())
+        except ValueError:
+            messagebox.showerror("Invalid input", "Year and month must be integers.")
+            return
+
+        rows = load_schedule_for_month(year, month)
+        self.populate_calendar(year, month, rows)
+
+    def populate_calendar(self, year, month, rows):
+        import calendar
+
+        row_map = {int(r[1].split("-")[2]): r for r in rows}
+        cal = calendar.Calendar(firstweekday=6).monthdayscalendar(year, month)
+
+        for week_idx, week in enumerate(cal):
+            for col_idx, day in enumerate(week):
+                label = self.calendar_cells[(week_idx, col_idx)]
+                if day == 0:
+                    label.config(text="", bg="#f5f5f5")
+                else:
+                    row = row_map.get(day)
+                    lines = [str(day)]
+                    if row:
+                        if row[3]:
+                            lines.append(f"M1: {row[3]}")
+                        if row[5]:
+                            lines.append(f"M2: {row[5]}")
+                        if row[7]:
+                            lines.append(f"M3: {row[7]}")
+                        if row[9]:
+                            lines.append(f"A1: {row[9]}")
+                        if row[11]:
+                            lines.append(f"A2: {row[11]}")
+                        if row[13]:
+                            lines.append(f"A3: {row[13]}")
+                    else:
+                        lines.append("No schedule")
+                    label.config(text="\n".join(lines), bg="#ffffff")
+
+    def export_csv(self):
+        try:
+            year = int(self.year_var.get())
+            month = int(self.month_var.get())
+        except ValueError:
+            messagebox.showerror("Invalid input", "Year and month must be integers.")
+            return
+
+        rows = load_schedule_for_month(year, month)
+        path = asksaveasfilename(defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["Date", "Morning 1", "Morning 2", "Morning 3", "Afternoon 1", "Afternoon 2", "Afternoon 3"])
+            for row in rows:
+                writer.writerow([row[1], row[3], row[5], row[7], row[9], row[11], row[13]])
+
+        messagebox.showinfo("Export Complete", f"Schedule exported to {path}")
+
+    def generate_schedule(self):
+        try:
+            year = int(self.year_var.get())
+            month = int(self.month_var.get())
+        except ValueError:
+            messagebox.showerror("Invalid input", "Year and month must be integers.")
+            return
+
+        try:
+            schedule_rows, warnings = generate_month_schedule(
+                year,
+                month,
+                use_three_morning=self.morning_three_var.get(),
+                use_three_afternoon=self.afternoon_three_var.get(),
+            )
+
+            self.output.delete("1.0", "end")
+            self.output.insert("end", f"Generated schedule for {year}-{month:02d}\n\n")
+
+            if warnings:
+                self.output.insert("end", "Warnings:\n")
+                for warning in warnings:
+                    self.output.insert("end", f"- {warning}\n")
+                self.output.insert("end", "\n")
+
+            self.output.insert("end", "Generated rows:\n")
+            for row in schedule_rows[:10]:
+                self.output.insert("end", f"{row}\n")
+
+            messagebox.showinfo("Success", "Schedule generated successfully.")
+
+        except Exception as exc:
+            messagebox.showerror("Generation Error", str(exc))
+            self.output.delete("1.0", "end")
+            self.output.insert("end", f"Error: {exc}")
+
+
+# --------------------------
+# MANUAL SCHEDULE EDITOR PAGE
+# --------------------------
+
+class EditSchedulePage:
+    def __init__(self, parent, app: BarnSchedulerApp):
+        self.app = app
+        self.frame = tk.Frame(parent, bg="#f5f5f5")
+
+        tk.Label(
+            self.frame,
+            text="Edit Schedule",
+            font=("Segoe UI", 16, "bold"),
+            bg="#f5f5f5",
+            fg="#333333",
+        ).pack(pady=20)
+
+        top = tk.Frame(self.frame, bg="#f5f5f5")
+        top.pack(fill="x", padx=20, pady=10)
+
+        tk.Label(top, text="Year:", bg="#f5f5f5").pack(side="left", padx=5)
+        self.year_var = tk.StringVar(value=str(datetime.now().year))
+        tk.Entry(top, textvariable=self.year_var, width=6).pack(side="left")
+
+        tk.Label(top, text="Month:", bg="#f5f5f5").pack(side="left", padx=5)
+        self.month_var = tk.StringVar(value=str(datetime.now().month))
+        tk.Entry(top, textvariable=self.month_var, width=4).pack(side="left")
+
+        tk.Button(top, text="Load Schedule", command=self.load_schedule).pack(side="left", padx=10)
+
+        tk.Label(top, text="Assign Staff:", bg="#f5f5f5").pack(side="left", padx=5)
+        self.staff_var = tk.StringVar()
+        self.staff_combo = ttk.Combobox(top, textvariable=self.staff_var, state="readonly", width=20)
+        self.staff_combo.pack(side="left", padx=5)
+
+        tk.Button(top, text="Save Change", command=self.save_change).pack(side="left", padx=10)
+
+        self.tree = ttk.Treeview(
+            self.frame,
+            columns=("date", "m1", "m2", "m3", "a1", "a2", "a3"),
+            show="headings",
+        )
+        for col, text in [
+            ("date", "Date"),
+            ("m1", "Morning 1"),
+            ("m2", "Morning 2"),
+            ("m3", "Morning 3"),
+            ("a1", "Afternoon 1"),
+            ("a2", "Afternoon 2"),
+            ("a3", "Afternoon 3"),
+        ]:
+            self.tree.heading(col, text=text)
+            self.tree.column(col, width=120, anchor="center")
+        self.tree.pack(fill="both", expand=True, padx=20, pady=20)
+
+        self.tree.bind("<ButtonRelease-1>", self.on_cell_selected)
+
+        self.selected_date = None
+        self.selected_column = None
+
+    def on_show(self):
+        self.refresh_staff_list()
+        self.load_schedule()
+
+    def refresh_staff_list(self):
+        names = self.app.get_active_staff_names()
+        self.staff_combo["values"] = names
+
+    def load_schedule(self):
+        try:
+            year = int(self.year_var.get())
+            month = int(self.month_var.get())
+        except ValueError:
+            messagebox.showerror("Invalid input", "Year and month must be integers.")
+            return
+
+        rows = load_schedule_for_month(year, month)
+        self.tree.delete(*self.tree.get_children())
+
+        for row in rows:
+            # row indices:
+            # 0: schedule_id
+            # 1: date
+            # 2: m1_id, 3: m1_name
+            # 4: m2_id, 5: m2_name
+            # 6: m3_id, 7: m3_name
+            # 8: a1_id, 9: a1_name
+            # 10: a2_id, 11: a2_name
+            # 12: a3_id, 13: a3_name
+            date = row[1]
+            m1 = row[3] or "—"
+            m2 = row[5] or "—"
+            m3 = row[7] or "—"
+            a1 = row[9] or "—"
+            a2 = row[11] or "—"
+            a3 = row[13] or "—"
+            self.tree.insert("", "end", values=(date, m1, m2, m3, a1, a2, a3))
+
+    def on_cell_selected(self, event):
+        selected = self.tree.selection()
+        if not selected:
+            return
+
+        item = self.tree.item(selected[0])
+        values = item["values"]
+        self.selected_date = values[0]
+
+        region = self.tree.identify("region", event.x, event.y)
+        if region != "cell":
+            self.selected_column = None
+            return
+
+        col_id = self.tree.identify_column(event.x)
+        col_index = int(col_id.replace("#", "")) - 1
+        columns = ["date", "m1", "m2", "m3", "a1", "a2", "a3"]
+        col_name = columns[col_index]
+
+        if col_name == "date":
+            self.selected_column = None
+            messagebox.showinfo("Info", "Select a shift cell, not the date.")
+        else:
+            self.selected_column = col_name
+
+    def save_change(self):
+        if not self.selected_date or not self.selected_column:
+            messagebox.showerror("Error", "No shift cell selected.")
+            return
+
+        staff_name = self.staff_var.get()
+        if not staff_name:
+            messagebox.showerror("Error", "Select a staff member to assign.")
+            return
+
+        staff_id = self.app.get_staff_id_by_name(staff_name)
+        if staff_id is None:
+            messagebox.showerror("Error", "Selected staff not found.")
+            return
+
+        col_map = {
+            "m1": "morning_staff1",
+            "m2": "morning_staff2",
+            "m3": "morning_staff3",
+            "a1": "afternoon_staff1",
+            "a2": "afternoon_staff2",
+            "a3": "afternoon_staff3",
+        }
+        field = col_map.get(self.selected_column)
+        if not field:
+            messagebox.showerror("Error", "Invalid column selected.")
+            return
+
+        from database import get_connection
+
+        conn = get_connection()
+        cur = conn.cursor()
+        cur.execute(f"UPDATE schedule SET {field} = ? WHERE date = ?", (staff_id, self.selected_date))
+        conn.commit()
+        conn.close()
+
+        messagebox.showinfo("Success", f"Updated {self.selected_column} on {self.selected_date}.")
+        self.load_schedule()
+
+
+# --------------------------
+# ENTRY POINT
+# --------------------------
+
+if __name__ == "__main__":
+    app = BarnSchedulerApp()
+    app.mainloop()

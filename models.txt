@@ -1,0 +1,161 @@
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+import calendar
+from typing import List, Optional
+
+
+@dataclass
+class Staff:
+    id: int
+    name: str
+    fixed_weekdays: bool
+    fixed_weekends: bool
+    fixed_morning: bool
+    fixed_afternoon: bool
+    active: bool
+    monday: bool = False
+    tuesday: bool = False
+    wednesday: bool = False
+    thursday: bool = False
+    friday: bool = False
+    saturday: bool = False
+    sunday: bool = False
+    fixed_schedule: bool = False
+
+    # compatibility properties used elsewhere
+    @property
+    def morning_only(self) -> bool:
+        return bool(self.fixed_morning) and not bool(self.fixed_afternoon)
+
+    @property
+    def afternoon_only(self) -> bool:
+        return bool(self.fixed_afternoon) and not bool(self.fixed_morning)
+
+    def is_weekday_only(self) -> bool:
+        return bool(self.fixed_weekdays) and not bool(self.fixed_weekends)
+
+    def is_weekend_only(self) -> bool:
+        return bool(self.fixed_weekends) and not bool(self.fixed_weekdays)
+
+    @classmethod
+    def from_row(cls, row):
+        # handle sqlite row tuple or dict
+        if isinstance(row, dict):
+            return cls(
+                id=int(row.get("id")),
+                name=row.get("name"),
+                fixed_weekdays=bool(row.get("fixed_weekdays", False)),
+                fixed_weekends=bool(row.get("fixed_weekends", False)),
+                fixed_morning=bool(row.get("fixed_morning", False)),
+                fixed_afternoon=bool(row.get("fixed_afternoon", False)),
+                active=bool(row.get("active", True)),
+                monday=bool(row.get("monday", False)),
+                tuesday=bool(row.get("tuesday", False)),
+                wednesday=bool(row.get("wednesday", False)),
+                thursday=bool(row.get("thursday", False)),
+                friday=bool(row.get("friday", False)),
+                saturday=bool(row.get("saturday", False)),
+                sunday=bool(row.get("sunday", False)),
+                fixed_schedule=bool(row.get("fixed_schedule", False)),
+            )
+        else:
+            # tuple style: allow missing trailing fields
+            vals = list(row)
+            # pad to expected length
+            while len(vals) < 15:
+                vals.append(None)
+            return cls(
+                id=int(vals[0]),
+                name=vals[1],
+                fixed_weekdays=bool(vals[2]),
+                fixed_weekends=bool(vals[3]),
+                fixed_morning=bool(vals[4]),
+                fixed_afternoon=bool(vals[5]),
+                active=bool(vals[6]),
+                monday=bool(vals[7]) if vals[7] is not None else False,
+                tuesday=bool(vals[8]) if vals[8] is not None else False,
+                wednesday=bool(vals[9]) if vals[9] is not None else False,
+                thursday=bool(vals[10]) if vals[10] is not None else False,
+                friday=bool(vals[11]) if vals[11] is not None else False,
+                saturday=bool(vals[12]) if vals[12] is not None else False,
+                sunday=bool(vals[13]) if vals[13] is not None else False,
+                fixed_schedule=bool(vals[14]) if vals[14] is not None else False,
+            )
+
+    @classmethod
+    def from_db_row(cls, row):
+        return cls.from_row(row)
+
+
+@dataclass
+class Availability:
+    staff_id: int
+    date: str  # "YYYY-MM-DD"
+    code: str  # AM, AE, AA, UM, UE, UA, OFF
+
+    def allows_shift(self, shift: str) -> bool:
+        code = (self.code or "").upper()
+        if code in ("AA", "AM", "AE"):
+            return True
+        if code == "UM":
+            return shift == "afternoon"
+        if code == "UE":
+            return shift == "morning"
+        return False
+
+    def preference_score(self, shift: str) -> int:
+        code = (self.code or "").upper()
+        if code == "AA":
+            return 1
+        if code == "AM":
+            return 2 if shift == "morning" else 1
+        if code == "AE":
+            return 2 if shift == "afternoon" else 1
+        if code == "UM":
+            return 0 if shift == "morning" else 2
+        if code == "UE":
+            return 2 if shift == "morning" else 0
+        return 0
+
+
+# --------------------------
+# DATE / CALENDAR HELPERS
+# --------------------------
+
+def get_days_in_month(year: int, month: int) -> List[str]:
+    first = date(year, month, 1)
+    _, ndays = calendar.monthrange(year, month)
+    return [(first + timedelta(days=i)).isoformat() for i in range(ndays)]
+
+
+def is_weekend(year: int, month: int, day: int) -> bool:
+    return calendar.weekday(year, month, day) >= 5  # Sat=5, Sun=6
+
+
+def is_weekday(year: int, month: int, day: int) -> bool:
+    return calendar.weekday(year, month, day) < 5
+
+
+# --------------------------
+# DAY RANGE PARSER (existing helper)
+# --------------------------
+
+def parse_day_input(day_string: str) -> List[int]:
+    """Parse strings like '1-3,5,7-9' into list of ints."""
+    out: List[int] = []
+    parts = [p.strip() for p in (day_string or "").split(",") if p.strip()]
+    for p in parts:
+        if "-" in p:
+            a, b = p.split("-", 1)
+            try:
+                a_i = int(a)
+                b_i = int(b)
+                out.extend(list(range(a_i, b_i + 1)))
+            except ValueError:
+                continue
+        else:
+            try:
+                out.append(int(p))
+            except ValueError:
+                continue
+    return sorted(set(out))
