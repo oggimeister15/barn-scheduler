@@ -87,12 +87,14 @@ class BarnSchedulerApp(tk.Tk):
         tk.Button(self.sidebar, text="Staff", command=lambda: self.show_page("Staff"), **btn_cfg).pack(fill="x")
         tk.Button(self.sidebar, text="Availability", command=lambda: self.show_page("Availability"), **btn_cfg).pack(fill="x")
         tk.Button(self.sidebar, text="Manual Schedule", command=lambda: self.show_page("Manual"), **btn_cfg).pack(fill="x")
+        tk.Button(self.sidebar, text="Printable Schedule", command=lambda: self.show_page("Printable"), **btn_cfg).pack(fill="x")
 
     def _create_pages(self):
         self.pages["Dashboard"] = DashboardPage(self.content, self)
         self.pages["Staff"] = StaffPage(self.content, self)
         self.pages["Availability"] = AvailabilityPage(self.content, self)
         self.pages["Manual"] = ManualPage(self.content, self)
+        self.pages["Printable"] = PrintableSchedulePage(self.content, self)
 
         for page in self.pages.values():
             page.frame.place(relx=0, rely=0, relwidth=1, relheight=1)
@@ -1611,6 +1613,133 @@ class ManualPage:
 
         messagebox.showinfo("Schedule Cleared", f"Schedule for {year}-{month:02d} has been cleared.")
 
+class PrintableSchedulePage:
+    def __init__(self, parent, app: BarnSchedulerApp):
+        self.app = app
+        self.frame = tk.Frame(parent, bg="#ffffff")
+
+        # Controls
+        top = tk.Frame(self.frame, bg="#ffffff")
+        top.pack(side="top", fill="x", pady=10)
+
+        tk.Label(top, text="Year:", bg="#ffffff").pack(side="left", padx=5)
+        self.year_var = tk.StringVar(value=str(datetime.now().year))
+        tk.Entry(top, textvariable=self.year_var, width=6).pack(side="left")
+
+        tk.Label(top, text="Month:", bg="#ffffff").pack(side="left", padx=5)
+        self.month_var = tk.StringVar(value=str(datetime.now().month))
+        tk.Entry(top, textvariable=self.month_var, width=4).pack(side="left")
+
+        tk.Button(top, text="Generate Printable Page", command=self.generate_page).pack(side="left", padx=10)
+        tk.Button(top, text="Print", command=self.print_page).pack(side="left", padx=10)
+        tk.Button(top, text="Export CSV", command=self.export_csv).pack(side="left", padx=10)
+
+        self.grid_frame = tk.Frame(self.frame, bg="#ffffff")
+        self.grid_frame.pack(fill="both", expand=True, padx=20, pady=20)
+
+    def generate_page(self):
+        for widget in self.grid_frame.winfo_children():
+            widget.destroy()
+
+        year = int(self.year_var.get())
+        month = int(self.month_var.get())
+
+        # Headers
+        headers = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        for col, day in enumerate(headers):
+            tk.Label(self.grid_frame, text=day, font=("Segoe UI", 12, "bold"),
+                     bg="#ffffff").grid(row=0, column=col, padx=5, pady=5)
+
+        # Calendar math
+        first_weekday = calendar.weekday(year, month, 1)
+        start_col = (first_weekday + 1) % 7
+        days_in_month = calendar.monthrange(year, month)[1]
+
+        # Load schedule
+        schedule_rows = load_schedule_for_month(year, month)
+        schedule_map = {row[1]: row for row in schedule_rows}
+
+        day = 1
+        for r in range(1, 7):
+            for c in range(7):
+                if r == 1 and c < start_col:
+                    continue
+                if day > days_in_month:
+                    break
+
+                date_str = f"{year}-{month:02d}-{day:02d}"
+                row = schedule_map.get(date_str)
+
+                # Build cell
+                cell = tk.Frame(self.grid_frame, bg="#ffffff", bd=1, relief="solid")
+                cell.grid(row=r, column=c, padx=2, pady=2, sticky="nsew")
+
+                # Date label
+                tk.Label(cell, text=str(day), font=("Segoe UI", 12, "bold"),
+                         bg="#ffffff").pack(anchor="nw")
+
+                # Staff names
+                if row:
+                    _, _, m1_id, m1_name, m2_id, m2_name, m3_id, m3_name, \
+                        a1_id, a1_name, a2_id, a2_name, a3_id, a3_name = row
+
+                    staff_lines = []
+                    if m1_name: staff_lines.append(f"AM: {m1_name}")
+                    if m2_name: staff_lines.append(f"    {m2_name}")
+                    if m3_name: staff_lines.append(f"    {m3_name}")
+
+                    if a1_name: staff_lines.append(f"PM: {a1_name}")
+                    if a2_name: staff_lines.append(f"    {a2_name}")
+                    if a3_name: staff_lines.append(f"    {a3_name}")
+
+                    tk.Label(cell, text="\n".join(staff_lines),
+                             font=("Segoe UI", 10), bg="#ffffff", justify="left").pack(anchor="nw")
+
+                day += 1
+
+        # Expand evenly
+        for i in range(7):
+            self.grid_frame.grid_columnconfigure(i, weight=1)
+        for i in range(1, 7):
+            self.grid_frame.grid_rowconfigure(i, weight=1)
+
+    def print_page(self):
+        # Screenshot-based printing (works with Adobe PDF printer)
+        x = self.frame.winfo_rootx()
+        y = self.frame.winfo_rooty()
+        w = self.frame.winfo_width()
+        h = self.frame.winfo_height()
+
+        try:
+            import pyscreenshot as ImageGrab
+            img = ImageGrab.grab(bbox=(x, y, x+w, y+h))
+            img.show()  # User prints from viewer
+        except Exception:
+            messagebox.showinfo("Print", "Install 'pyscreenshot' to enable printing.")
+
+    def export_csv(self):
+        filename = asksaveasfilename(
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv")],
+            title="Save printable schedule as CSV",
+        )
+        if not filename:
+            return
+
+        year = int(self.year_var.get())
+        month = int(self.month_var.get())
+        schedule_rows = load_schedule_for_month(year, month)
+
+        with open(filename, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["Date", "Morning", "Afternoon"])
+            for row in schedule_rows:
+                date_str = row[1]
+                morning = ", ".join([row[3] or "", row[5] or "", row[7] or ""]).strip(", ")
+                afternoon = ", ".join([row[9] or "", row[11] or "", row[13] or ""]).strip(", ")
+                writer.writerow([date_str, morning, afternoon])
+
+        messagebox.showinfo("Success", f"Printable schedule exported to {filename}.")
 
 if __name__ == "__main__":
     app = BarnSchedulerApp()
