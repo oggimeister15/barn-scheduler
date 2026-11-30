@@ -5,6 +5,9 @@ from datetime import datetime
 import calendar
 from functools import partial
 import csv
+import os
+import sys
+import tempfile
 from tkinter.filedialog import asksaveasfilename
 
 from database import (
@@ -27,7 +30,13 @@ class BarnSchedulerApp(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Barn Scheduler Pro")
-        self.geometry("1600x900")
+        # Start at a size that fits common laptop displays; users can still resize/maximize.
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        start_w = min(1280, max(900, screen_w - 80))
+        start_h = min(760, max(600, screen_h - 100))
+        self.geometry(f"{start_w}x{start_h}")
+        self.minsize(900, 600)
         self.pages = {}
 
         initialize_database()
@@ -806,69 +815,69 @@ class ManualPage:
         ).pack(pady=10)
 
         # --------------------------
-        # Controls (fixed, non-scrolling)
+        # Compact controls arranged in two rows so they fit laptop displays.
         # --------------------------
         controls = tk.Frame(self.frame, bg="#f5f5f5")
-        controls.pack(pady=5, fill="x")
+        controls.pack(pady=4, fill="x", padx=8)
 
-        tk.Label(controls, text="Year:", bg="#f5f5f5").grid(row=0, column=0, sticky="w")
+        options_row = tk.Frame(controls, bg="#f5f5f5")
+        options_row.pack(fill="x", pady=(0, 3))
+
+        tk.Label(options_row, text="Year:", bg="#f5f5f5").pack(side="left")
         self.year_var = tk.StringVar(value="2026")
-        tk.Entry(controls, textvariable=self.year_var, width=6).grid(row=0, column=1, padx=5)
+        tk.Entry(options_row, textvariable=self.year_var, width=6).pack(side="left", padx=(4, 12))
 
-        tk.Label(controls, text="Month:", bg="#f5f5f5").grid(row=0, column=2, sticky="w")
+        tk.Label(options_row, text="Month:", bg="#f5f5f5").pack(side="left")
         self.month_var = tk.StringVar(value="7")
-        tk.Entry(controls, textvariable=self.month_var, width=4).grid(row=0, column=3, padx=5)
+        tk.Entry(options_row, textvariable=self.month_var, width=4).pack(side="left", padx=(4, 12))
 
-        # Toggles for 3-staff shifts
         self.use_three_morning_var = tk.BooleanVar(value=True)
         self.use_three_afternoon_var = tk.BooleanVar(value=True)
 
         tk.Checkbutton(
-            controls,
-            text="Use 3 staff for morning",
-            variable=self.use_three_morning_var,
-            bg="#f5f5f5",
-            command=self._update_third_slot_visibility,
-        ).grid(row=0, column=4, padx=10, sticky="w")
-
+            options_row, text="Use 3 staff for morning", variable=self.use_three_morning_var,
+            bg="#f5f5f5", command=self._update_third_slot_visibility,
+        ).pack(side="left", padx=5)
         tk.Checkbutton(
-            controls,
-            text="Use 3 staff for afternoon",
-            variable=self.use_three_afternoon_var,
-            bg="#f5f5f5",
-            command=self._update_third_slot_visibility,
-        ).grid(row=0, column=5, padx=10, sticky="w")
+            options_row, text="Use 3 staff for afternoon", variable=self.use_three_afternoon_var,
+            bg="#f5f5f5", command=self._update_third_slot_visibility,
+        ).pack(side="left", padx=5)
 
-        tk.Button(controls, text="Load Month", command=self.load_month).grid(row=0, column=6, padx=10)
-        tk.Button(controls, text="Fill Schedule", command=self.fill_schedule).grid(row=0, column=7, padx=10)
-        tk.Button(controls, text="Save Schedule", command=self.save_schedule).grid(row=0, column=8, padx=10)
-        tk.Button(controls, text="Export CSV", command=self.export_csv).grid(row=0, column=9, padx=10)
-        tk.Button(controls, text="Clear Schedule", command=self.clear_schedule).grid(row=0, column=10, padx=10)
+        actions_row = tk.Frame(controls, bg="#f5f5f5")
+        actions_row.pack(fill="x")
+        tk.Button(actions_row, text="Load Month", command=self.load_month).pack(side="left", padx=(0, 6))
+        tk.Button(actions_row, text="Fill Schedule", command=self.fill_schedule).pack(side="left", padx=6)
+        tk.Button(actions_row, text="Save Schedule", command=self.save_schedule).pack(side="left", padx=6)
+        tk.Button(actions_row, text="Export CSV", command=self.export_csv).pack(side="left", padx=6)
+        tk.Button(actions_row, text="Clear Schedule", command=self.clear_schedule).pack(side="left", padx=6)
 
         # --------------------------
-        # Scrollable calendar area
+        # Responsive, vertically scrollable calendar.
+        # The embedded frame tracks the canvas width, so all seven days fit
+        # without requiring horizontal scrolling.
         # --------------------------
         container = tk.Frame(self.frame, bg="#f5f5f5")
-        container.pack(pady=5, fill="both", expand=True)
+        container.pack(pady=4, fill="both", expand=True, padx=6)
 
-        self.canvas = tk.Canvas(container, bg="#f5f5f5")
+        self.canvas = tk.Canvas(container, bg="#f5f5f5", highlightthickness=0)
         self.canvas.pack(side="left", fill="both", expand=True)
-
         v_scroll = tk.Scrollbar(container, orient="vertical", command=self.canvas.yview)
         v_scroll.pack(side="right", fill="y")
-
-        h_scroll = tk.Scrollbar(self.frame, orient="horizontal", command=self.canvas.xview)
-        h_scroll.pack(side="bottom", fill="x")
-
-        self.canvas.configure(yscrollcommand=v_scroll.set, xscrollcommand=h_scroll.set)
+        self.canvas.configure(yscrollcommand=v_scroll.set)
 
         self.calendar_container = tk.Frame(self.canvas, bg="#f5f5f5")
-        self.canvas.create_window((0, 0), window=self.calendar_container, anchor="nw")
-
-        self.calendar_container.bind(
-            "<Configure>",
-            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        self.calendar_window = self.canvas.create_window(
+            (0, 0), window=self.calendar_container, anchor="nw"
         )
+        self.calendar_container.bind(
+            "<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        )
+        self.canvas.bind("<Configure>", self._resize_calendar_width)
+
+        # Mouse-wheel scrolling (Windows and macOS; Linux buttons included).
+        self.canvas.bind_all("<MouseWheel>", self._on_calendar_mousewheel)
+        self.canvas.bind_all("<Button-4>", lambda e: self.canvas.yview_scroll(-1, "units"))
+        self.canvas.bind_all("<Button-5>", lambda e: self.canvas.yview_scroll(1, "units"))
 
         # --------------------------
         # Data structures
@@ -882,83 +891,73 @@ class ManualPage:
         self._build_calendar_grid()
 
     # ------------------------------------------------------------
-    # Calendar grid (two-column AM/PM, 260x240 cells)
+    # Responsive calendar grid
     # ------------------------------------------------------------
+    def _resize_calendar_width(self, event):
+        self.canvas.itemconfigure(self.calendar_window, width=max(1, event.width))
+
+    def _on_calendar_mousewheel(self, event):
+        # Do not steal wheel events from other pages/widgets unless Manual is visible.
+        if self.app.header_label.cget("text").endswith("Manual"):
+            self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
     def _build_calendar_grid(self):
         headers = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
         for col, day in enumerate(headers):
             tk.Label(
-                self.calendar_container,
-                text=day,
-                bg="#f5f5f5",
-                fg="#333333",
-                font=("Segoe UI", 10, "bold"),
-            ).grid(row=0, column=col, padx=5, pady=5)
+                self.calendar_container, text=day, bg="#f5f5f5", fg="#333333",
+                font=("Segoe UI", 9, "bold"),
+            ).grid(row=0, column=col, padx=2, pady=3, sticky="ew")
 
         for r in range(1, 7):
             for c in range(7):
                 cell = tk.Frame(self.calendar_container, bg="#ffffff", bd=1, relief="solid")
                 cell.grid(row=r, column=c, padx=2, pady=2, sticky="nsew")
                 cell.grid_propagate(False)
-                cell.config(width=260, height=240)
+                cell.configure(height=224)
 
-                date_label = tk.Label(cell, text="", bg="#ffffff", anchor="w")
+                date_label = tk.Label(
+                    cell, text="", bg="#e9edf3", fg="#263449",
+                    anchor="w", font=("Segoe UI", 9, "bold"), padx=5, pady=2,
+                )
                 date_label.pack(fill="x")
 
-                # Inner layout: two columns (AM left, PM right)
+                # Stack AM and PM vertically so each dropdown gets the full day width.
                 inner = tk.Frame(cell, bg="#ffffff")
-                inner.pack(fill="both", expand=True, pady=4)
+                inner.pack(fill="both", expand=True, padx=4, pady=2)
 
-                # AM column
                 am_col = tk.Frame(inner, bg="#ffffff")
-                am_col.grid(row=0, column=0, sticky="nsew", padx=2)
-                tk.Label(am_col, text="AM:", bg="#ffffff").pack(anchor="w")
+                am_col.pack(fill="x", pady=(0, 2))
+                tk.Label(am_col, text="AM", bg="#ffffff", fg="#315b83",
+                         font=("Segoe UI", 8, "bold")).pack(anchor="w")
 
-                m1_var = tk.StringVar()
-                m2_var = tk.StringVar()
-                m3_var = tk.StringVar()
+                m_vars = [tk.StringVar() for _ in range(3)]
+                m_cbs = [ttk.Combobox(am_col, textvariable=m_vars[i], width=17,
+                                      state="readonly", font=("Segoe UI", 8)) for i in range(3)]
+                for cb in m_cbs:
+                    cb.pack(fill="x", pady=1)
 
-                m1_cb = ttk.Combobox(am_col, textvariable=m1_var, width=12, state="readonly")
-                m2_cb = ttk.Combobox(am_col, textvariable=m2_var, width=12, state="readonly")
-                m3_cb = ttk.Combobox(am_col, textvariable=m3_var, width=12, state="readonly")
-
-                m1_cb.pack(pady=1, anchor="w")
-                m2_cb.pack(pady=1, anchor="w")
-                m3_cb.pack(pady=1, anchor="w")
-
-                # PM column
                 pm_col = tk.Frame(inner, bg="#ffffff")
-                pm_col.grid(row=0, column=1, sticky="nsew", padx=2)
-                tk.Label(pm_col, text="PM:", bg="#ffffff").pack(anchor="w")
+                pm_col.pack(fill="x", pady=(1, 0))
+                tk.Label(pm_col, text="PM", bg="#ffffff", fg="#8a5635",
+                         font=("Segoe UI", 8, "bold")).pack(anchor="w")
 
-                a1_var = tk.StringVar()
-                a2_var = tk.StringVar()
-                a3_var = tk.StringVar()
-
-                a1_cb = ttk.Combobox(pm_col, textvariable=a1_var, width=12, state="readonly")
-                a2_cb = ttk.Combobox(pm_col, textvariable=a2_var, width=12, state="readonly")
-                a3_cb = ttk.Combobox(pm_col, textvariable=a3_var, width=12, state="readonly")
-
-                a1_cb.pack(pady=1, anchor="w")
-                a2_cb.pack(pady=1, anchor="w")
-                a3_cb.pack(pady=1, anchor="w")
+                a_vars = [tk.StringVar() for _ in range(3)]
+                a_cbs = [ttk.Combobox(pm_col, textvariable=a_vars[i], width=17,
+                                      state="readonly", font=("Segoe UI", 8)) for i in range(3)]
+                for cb in a_cbs:
+                    cb.pack(fill="x", pady=1)
 
                 self.day_cells[(r, c)] = {
-                    "frame": cell,
-                    "date_label": date_label,
-                    "date": None,
-                    "m_vars": [m1_var, m2_var, m3_var],
-                    "m_cbs": [m1_cb, m2_cb, m3_cb],
-                    "a_vars": [a1_var, a2_var, a3_var],
-                    "a_cbs": [a1_cb, a2_cb, a3_cb],
+                    "frame": cell, "date_label": date_label, "date": None,
+                    "m_vars": m_vars, "m_cbs": m_cbs, "a_vars": a_vars, "a_cbs": a_cbs,
                 }
 
         for i in range(7):
-            self.calendar_container.grid_columnconfigure(i, weight=1)
+            self.calendar_container.grid_columnconfigure(i, weight=1, uniform="calendar_day")
         for i in range(1, 7):
-            self.calendar_container.grid_rowconfigure(i, weight=1)
+            self.calendar_container.grid_rowconfigure(i, weight=0)
 
-        # Initial visibility of third slots
         self._update_third_slot_visibility()
 
     def _update_third_slot_visibility(self):
@@ -966,11 +965,11 @@ class ManualPage:
             m3_cb = cell["m_cbs"][2]
             a3_cb = cell["a_cbs"][2]
             if self.use_three_morning_var.get():
-                m3_cb.pack_configure(pady=1, anchor="w")
+                m3_cb.pack(fill="x", pady=1)
             else:
                 m3_cb.pack_forget()
             if self.use_three_afternoon_var.get():
-                a3_cb.pack_configure(pady=1, anchor="w")
+                a3_cb.pack(fill="x", pady=1)
             else:
                 a3_cb.pack_forget()
 
@@ -1614,132 +1613,295 @@ class ManualPage:
         messagebox.showinfo("Schedule Cleared", f"Schedule for {year}-{month:02d} has been cleared.")
 
 class PrintableSchedulePage:
+    """Monthly schedule preview controls and Letter-size PDF export."""
+
     def __init__(self, parent, app: BarnSchedulerApp):
         self.app = app
         self.frame = tk.Frame(parent, bg="#ffffff")
 
-        # Controls
         top = tk.Frame(self.frame, bg="#ffffff")
-        top.pack(side="top", fill="x", pady=10)
+        top.pack(side="top", fill="x", pady=8, padx=10)
 
-        tk.Label(top, text="Year:", bg="#ffffff").pack(side="left", padx=5)
+        tk.Label(top, text="Year:", bg="#ffffff").pack(side="left", padx=(0, 4))
         self.year_var = tk.StringVar(value=str(datetime.now().year))
-        tk.Entry(top, textvariable=self.year_var, width=6).pack(side="left")
+        tk.Entry(top, textvariable=self.year_var, width=6).pack(side="left", padx=(0, 12))
 
-        tk.Label(top, text="Month:", bg="#ffffff").pack(side="left", padx=5)
+        tk.Label(top, text="Month:", bg="#ffffff").pack(side="left", padx=(0, 4))
         self.month_var = tk.StringVar(value=str(datetime.now().month))
-        tk.Entry(top, textvariable=self.month_var, width=4).pack(side="left")
+        tk.Entry(top, textvariable=self.month_var, width=4).pack(side="left", padx=(0, 12))
 
-        tk.Button(top, text="Generate Printable Page", command=self.generate_page).pack(side="left", padx=10)
-        tk.Button(top, text="Print", command=self.print_page).pack(side="left", padx=10)
-        tk.Button(top, text="Export CSV", command=self.export_csv).pack(side="left", padx=10)
+        tk.Label(top, text="PDF orientation:", bg="#ffffff").pack(side="left", padx=(0, 4))
+        self.orientation_var = tk.StringVar(value="Landscape")
+        ttk.Combobox(top, textvariable=self.orientation_var, values=["Landscape", "Portrait"],
+                     state="readonly", width=11).pack(side="left", padx=(0, 12))
+
+        tk.Button(top, text="Export PDF", command=self.export_pdf).pack(side="left", padx=5)
+        tk.Button(top, text="Open PDF to Print", command=self.print_page).pack(side="left", padx=5)
+        tk.Button(top, text="Export CSV", command=self.export_csv).pack(side="left", padx=5)
+
+        self.status_label = tk.Label(
+            self.frame, text="Choose a month and orientation, then export or open the PDF to print.",
+            bg="#ffffff", fg="#555555", anchor="w",
+        )
+        self.status_label.pack(fill="x", padx=14, pady=(0, 8))
 
         self.grid_frame = tk.Frame(self.frame, bg="#ffffff")
-        self.grid_frame.pack(fill="both", expand=True, padx=20, pady=20)
+        self.grid_frame.pack(fill="both", expand=True, padx=12, pady=8)
+
+    def _get_month_data(self):
+        try:
+            year = int(self.year_var.get())
+            month = int(self.month_var.get())
+            if not 1 <= month <= 12 or not 1900 <= year <= 9999:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Invalid date", "Enter a valid year and month (1–12).")
+            return None
+        return year, month, load_schedule_for_month(year, month)
 
     def generate_page(self):
+        """Show a lightweight on-screen preview; PDF export is the print-quality output."""
+        data = self._get_month_data()
+        if not data:
+            return
+        year, month, schedule_rows = data
         for widget in self.grid_frame.winfo_children():
             widget.destroy()
 
-        year = int(self.year_var.get())
-        month = int(self.month_var.get())
-
-        # Headers
+        title = f"{calendar.month_name[month]} {year} — Barn Schedule"
+        tk.Label(self.grid_frame, text=title, bg="#ffffff", fg="#263449",
+                 font=("Segoe UI", 16, "bold")).pack(pady=(4, 10))
         headers = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-        for col, day in enumerate(headers):
-            tk.Label(self.grid_frame, text=day, font=("Segoe UI", 12, "bold"),
-                     bg="#ffffff").grid(row=0, column=col, padx=5, pady=5)
-
-        # Calendar math
-        first_weekday = calendar.weekday(year, month, 1)
-        start_col = (first_weekday + 1) % 7
-        days_in_month = calendar.monthrange(year, month)[1]
-
-        # Load schedule
-        schedule_rows = load_schedule_for_month(year, month)
+        grid = tk.Frame(self.grid_frame, bg="#ffffff")
+        grid.pack(fill="both", expand=True)
+        for col, name in enumerate(headers):
+            tk.Label(grid, text=name, bg="#e9edf3", font=("Segoe UI", 9, "bold"),
+                     relief="solid", bd=1).grid(row=0, column=col, sticky="nsew")
         schedule_map = {row[1]: row for row in schedule_rows}
-
-        day = 1
-        for r in range(1, 7):
-            for c in range(7):
-                if r == 1 and c < start_col:
+        weeks = calendar.monthcalendar(year, month)
+        for r, week in enumerate(weeks, start=1):
+            for c, day in enumerate(week):
+                cell = tk.Frame(grid, bg="#ffffff", relief="solid", bd=1)
+                cell.grid(row=r, column=c, sticky="nsew", padx=1, pady=1)
+                if not day:
                     continue
-                if day > days_in_month:
-                    break
+                date_str = f"{year}-{month:02d}-{day:02d}"
+                row = schedule_map.get(date_str)
+                tk.Label(cell, text=str(day), bg="#e9edf3", anchor="w",
+                         font=("Segoe UI", 9, "bold")).pack(fill="x")
+                if row:
+                    am = [row[3], row[5], row[7]]
+                    pm = [row[9], row[11], row[13]]
+                    tk.Label(cell, text="AM: " + ", ".join(x for x in am if x),
+                             bg="#ffffff", justify="left", anchor="w", wraplength=135,
+                             font=("Segoe UI", 8)).pack(fill="x", anchor="w")
+                    tk.Label(cell, text="PM: " + ", ".join(x for x in pm if x),
+                             bg="#ffffff", justify="left", anchor="w", wraplength=135,
+                             font=("Segoe UI", 8)).pack(fill="x", anchor="w")
+        for c in range(7):
+            grid.grid_columnconfigure(c, weight=1, uniform="preview_col")
+        for r in range(1, len(weeks) + 1):
+            grid.grid_rowconfigure(r, weight=1, uniform="preview_row")
+        self.status_label.config(text=f"Preview: {calendar.month_name[month]} {year}. PDF export uses US Letter paper.")
+
+    @staticmethod
+    def _wrap_pdf_text(text, font_name, font_size, max_width, string_width):
+        words = str(text).split()
+        lines, current = [], ""
+        for word in words:
+            candidate = word if not current else current + " " + word
+            if string_width(candidate, font_name, font_size) <= max_width:
+                current = candidate
+            else:
+                if current:
+                    lines.append(current)
+                current = word
+        if current:
+            lines.append(current)
+        return lines or [""]
+
+    def _create_pdf(self, filename, year, month, schedule_rows, orientation):
+        try:
+            from reportlab.lib.pagesizes import letter, landscape
+            from reportlab.lib import colors
+            from reportlab.pdfgen import canvas
+            from reportlab.pdfbase.pdfmetrics import stringWidth
+        except ImportError as exc:
+            raise RuntimeError("PDF export requires ReportLab. Install it with: python -m pip install reportlab") from exc
+
+        page_size = landscape(letter) if orientation == "Landscape" else letter
+        page_w, page_h = page_size
+        pdf = canvas.Canvas(filename, pagesize=page_size)
+        pdf.setTitle(f"Barn Schedule - {calendar.month_name[month]} {year}")
+        margin_x = 24
+        margin_top = 24
+        margin_bottom = 24
+        title_h = 34
+        weekday_h = 20
+        grid_top = page_h - margin_top - title_h - weekday_h
+        grid_bottom = margin_bottom
+        grid_w = page_w - 2 * margin_x
+        weeks = calendar.monthcalendar(year, month)
+        rows_count = len(weeks)
+        cell_w = grid_w / 7
+        cell_h = (grid_top - grid_bottom) / rows_count
+
+        # Title and month heading
+        pdf.setFillColor(colors.HexColor("#263449"))
+        pdf.setFont("Helvetica-Bold", 17)
+        pdf.drawCentredString(page_w / 2, page_h - margin_top - 18,
+                              f"{calendar.month_name[month]} {year} — Barn Schedule")
+        pdf.setFont("Helvetica", 8)
+        pdf.setFillColor(colors.HexColor("#555555"))
+        pdf.drawCentredString(page_w / 2, page_h - margin_top - 30,
+                              "Morning and afternoon staff assignments")
+
+        # Weekday header row
+        headers = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+        header_y = grid_top
+        for col, label in enumerate(headers):
+            x = margin_x + col * cell_w
+            pdf.setFillColor(colors.HexColor("#e9edf3"))
+            pdf.rect(x, header_y, cell_w, weekday_h, fill=1, stroke=0)
+            pdf.setStrokeColor(colors.HexColor("#8793a3"))
+            pdf.rect(x, header_y, cell_w, weekday_h, fill=0, stroke=1)
+            pdf.setFillColor(colors.HexColor("#263449"))
+            pdf.setFont("Helvetica-Bold", 7.5 if orientation == "Landscape" else 7)
+            pdf.drawCentredString(x + cell_w / 2, header_y + 7, label)
+
+        schedule_map = {row[1]: row for row in schedule_rows}
+        for week_index, week in enumerate(weeks):
+            y = grid_top - (week_index + 1) * cell_h
+            for col, day in enumerate(week):
+                x = margin_x + col * cell_w
+                pdf.setFillColor(colors.white)
+                pdf.rect(x, y, cell_w, cell_h, fill=1, stroke=0)
+                pdf.setStrokeColor(colors.HexColor("#8793a3"))
+                pdf.setLineWidth(0.6)
+                pdf.rect(x, y, cell_w, cell_h, fill=0, stroke=1)
+                if not day:
+                    continue
 
                 date_str = f"{year}-{month:02d}-{day:02d}"
                 row = schedule_map.get(date_str)
+                pad = 5
+                top_y = y + cell_h - 12
+                pdf.setFillColor(colors.HexColor("#263449"))
+                pdf.setFont("Helvetica-Bold", 9)
+                pdf.drawString(x + pad, top_y, str(day))
+                if not row:
+                    continue
 
-                # Build cell
-                cell = tk.Frame(self.grid_frame, bg="#ffffff", bd=1, relief="solid")
-                cell.grid(row=r, column=c, padx=2, pady=2, sticky="nsew")
+                am_names = [name for name in (row[3], row[5], row[7]) if name]
+                pm_names = [name for name in (row[9], row[11], row[13]) if name]
+                content_width = cell_w - 2 * pad
+                # Slightly smaller type in portrait because its seven columns are narrower.
+                base_font = 7.0 if orientation == "Landscape" else 6.1
+                base_line_gap = 8.2 if orientation == "Landscape" else 7.2
+                cursor_y = top_y - 12
+                for shift, names, color in (
+                    ("AM", am_names, colors.HexColor("#315b83")),
+                    ("PM", pm_names, colors.HexColor("#8a5635")),
+                ):
+                    pdf.setFillColor(color)
+                    pdf.setFont("Helvetica-Bold", base_font)
+                    pdf.drawString(x + pad, cursor_y, shift + ":")
+                    cursor_y -= base_line_gap
+                    if names:
+                        text = ", ".join(names)
+                        font_size = base_font
+                        line_gap = base_line_gap
+                        lines = self._wrap_pdf_text(text, "Helvetica", font_size, content_width, stringWidth)
+                        # Keep the content inside its day cell; reduce font if names wrap excessively.
+                        while len(lines) * line_gap > max(1, cursor_y - (y + 4)) and font_size > 5.0:
+                            font_size -= 0.25
+                            line_gap = max(6.0, font_size + 1.2)
+                            lines = self._wrap_pdf_text(text, "Helvetica", font_size, content_width, stringWidth)
+                        pdf.setFillColor(colors.HexColor("#222222"))
+                        pdf.setFont("Helvetica", font_size)
+                        for line in lines:
+                            if cursor_y < y + 3:
+                                break
+                            pdf.drawString(x + pad, cursor_y, line)
+                            cursor_y -= line_gap
+                    else:
+                        pdf.setFillColor(colors.HexColor("#777777"))
+                        pdf.setFont("Helvetica-Oblique", base_font - 0.4)
+                        pdf.drawString(x + pad, cursor_y, "Unassigned")
+                        cursor_y -= base_line_gap
+                    cursor_y -= 2
 
-                # Date label
-                tk.Label(cell, text=str(day), font=("Segoe UI", 12, "bold"),
-                         bg="#ffffff").pack(anchor="nw")
+        pdf.showPage()
+        pdf.save()
 
-                # Staff names
-                if row:
-                    _, _, m1_id, m1_name, m2_id, m2_name, m3_id, m3_name, \
-                        a1_id, a1_name, a2_id, a2_name, a3_id, a3_name = row
-
-                    staff_lines = []
-                    if m1_name: staff_lines.append(f"AM: {m1_name}")
-                    if m2_name: staff_lines.append(f"    {m2_name}")
-                    if m3_name: staff_lines.append(f"    {m3_name}")
-
-                    if a1_name: staff_lines.append(f"PM: {a1_name}")
-                    if a2_name: staff_lines.append(f"    {a2_name}")
-                    if a3_name: staff_lines.append(f"    {a3_name}")
-
-                    tk.Label(cell, text="\n".join(staff_lines),
-                             font=("Segoe UI", 10), bg="#ffffff", justify="left").pack(anchor="nw")
-
-                day += 1
-
-        # Expand evenly
-        for i in range(7):
-            self.grid_frame.grid_columnconfigure(i, weight=1)
-        for i in range(1, 7):
-            self.grid_frame.grid_rowconfigure(i, weight=1)
-
-    def print_page(self):
-        # Screenshot-based printing (works with Adobe PDF printer)
-        x = self.frame.winfo_rootx()
-        y = self.frame.winfo_rooty()
-        w = self.frame.winfo_width()
-        h = self.frame.winfo_height()
-
-        try:
-            import pyscreenshot as ImageGrab
-            img = ImageGrab.grab(bbox=(x, y, x+w, y+h))
-            img.show()  # User prints from viewer
-        except Exception:
-            messagebox.showinfo("Print", "Install 'pyscreenshot' to enable printing.")
-
-    def export_csv(self):
+    def export_pdf(self):
+        data = self._get_month_data()
+        if not data:
+            return
+        year, month, schedule_rows = data
+        orientation = self.orientation_var.get()
+        default_name = f"Barn_Schedule_{year}_{month:02d}_{orientation}.pdf"
         filename = asksaveasfilename(
-            defaultextension=".csv",
-            filetypes=[("CSV files", "*.csv")],
-            title="Save printable schedule as CSV",
+            defaultextension=".pdf", initialfile=default_name,
+            filetypes=[("PDF files", "*.pdf")], title="Export Barn Schedule PDF",
         )
         if not filename:
             return
+        try:
+            self._create_pdf(filename, year, month, schedule_rows, orientation)
+        except Exception as exc:
+            messagebox.showerror("PDF Export Error", str(exc))
+            return
+        self.status_label.config(text=f"PDF created: {filename}")
+        messagebox.showinfo("PDF Exported", f"Your {orientation.lower()} schedule was saved to:\n{filename}")
 
-        year = int(self.year_var.get())
-        month = int(self.month_var.get())
-        schedule_rows = load_schedule_for_month(year, month)
+    def print_page(self):
+        """Generate a real PDF and open it in the default PDF viewer for printing."""
+        data = self._get_month_data()
+        if not data:
+            return
+        year, month, schedule_rows = data
+        orientation = self.orientation_var.get()
+        filename = os.path.join(
+            tempfile.gettempdir(),
+            f"Barn_Schedule_{year}_{month:02d}_{orientation}.pdf",
+        )
+        try:
+            self._create_pdf(filename, year, month, schedule_rows, orientation)
+            if sys.platform.startswith("win"):
+                os.startfile(filename)
+            elif sys.platform == "darwin":
+                import subprocess
+                subprocess.Popen(["open", filename])
+            else:
+                import subprocess
+                subprocess.Popen(["xdg-open", filename])
+        except Exception as exc:
+            messagebox.showerror("Print Error", str(exc))
+            return
+        self.status_label.config(text=f"Opened PDF for printing: {filename}")
 
-        with open(filename, "w", newline="") as f:
+    def export_csv(self):
+        data = self._get_month_data()
+        if not data:
+            return
+        year, month, schedule_rows = data
+        filename = asksaveasfilename(
+            defaultextension=".csv", initialfile=f"Barn_Schedule_{year}_{month:02d}.csv",
+            filetypes=[("CSV files", "*.csv")], title="Save printable schedule as CSV",
+        )
+        if not filename:
+            return
+        with open(filename, "w", newline="", encoding="utf-8-sig") as f:
             writer = csv.writer(f)
             writer.writerow(["Date", "Morning", "Afternoon"])
             for row in schedule_rows:
                 date_str = row[1]
-                morning = ", ".join([row[3] or "", row[5] or "", row[7] or ""]).strip(", ")
-                afternoon = ", ".join([row[9] or "", row[11] or "", row[13] or ""]).strip(", ")
+                morning = ", ".join(name for name in (row[3], row[5], row[7]) if name)
+                afternoon = ", ".join(name for name in (row[9], row[11], row[13]) if name)
                 writer.writerow([date_str, morning, afternoon])
-
         messagebox.showinfo("Success", f"Printable schedule exported to {filename}.")
+
 
 if __name__ == "__main__":
     app = BarnSchedulerApp()
