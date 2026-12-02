@@ -74,6 +74,185 @@ def _build_availability_map(year: int, month: int) -> Dict[Tuple[int, str], Avai
 # MAIN SCHEDULER
 # ============================================================
 
+def _eligible_for_shift(staff: Staff, date_str: str, shift: str,
+                        availability: Optional[Availability]) -> bool:
+    """Return whether a staff member can work this date/shift."""
+    if not staff.active:
+        return False
+
+    if availability is not None:
+        if availability.is_hard_unavailable(shift):
+            return False
+        required = availability.required_shift()
+        if required not in (None, "any", shift):
+            return False
+    else:
+        # When no date-specific code exists, the employee's weekday
+        # availability is the source of truth.
+        from datetime import datetime
+        weekday = datetime.fromisoformat(date_str).strftime("%A").lower()
+        if not getattr(staff, weekday, False):
+            return False
+
+    if shift == "morning" and staff.afternoon_only:
+        return False
+    if shift == "afternoon" and staff.morning_only:
+        return False
+    return True
+
+
+def _staff_priority(staff: Staff, date_str: str, shift: str,
+                    availability: Optional[Availability],
+                    monthly_opportunities: Dict[int, int],
+                    monthly_assignments: Dict[int, int]) -> float:
+    """Priority score: honor commitments, scarce availability, then balance load."""
+    score = 0.0
+    if availability and availability.essential_day:
+        score += 100000
+    if staff.essential_month:
+        score += 50000
+    if staff_matches_fixed_rule(staff, date_str, shift):
+        score += 20000
+
+    if availability:
+        code = (availability.code or "").upper()
+        if code == "AA":
+            score += 3000
+        score += availability.preference_score(shift) * 10
+    else:
+        score += 10
+        if shift == "morning" and staff.fixed_morning:
+            score += 20
+        if shift == "afternoon" and staff.fixed_afternoon:
+            score += 20
+
+    if staff.position == 0:
+        score += 2
+    elif staff.position == 1:
+        score += 1
+    # Retain the application's existing fallback preference order.
+    if staff.id == 9:
+        score += 3
+    elif staff.id == 2:
+        score += 2
+
+    # A person with only a handful of eligible opportunities should not
+    # lose out to someone available nearly every day. Reduce repeat loading
+    # over the month without allowing fairness to override hard constraints.
+    opportunities = max(1, monthly_opportunities.get(staff.id, 1))
+    score += 40.0 / opportunities
+    score -= 2.0 * monthly_assignments.get(staff.id, 0)
+    return score
+
+
+def _allocate_day(date_str: str, staff_list: List[Staff],
+                  availability_map: Dict[Tuple[int, str], Availability],
+                  morning_slots: int, afternoon_slots: int,
+                  monthly_opportunities: Dict[int, int],
+                  monthly_assignments: Dict[int, int],
+                  existing_morning: Optional[List[Optional[int]]] = None,
+                  existing_afternoon: Optional[List[Optional[int]]] = None):
+    """Fill daily shift slots with maximum distinct coverage before doubles."""
+    morning = list(existing_morning or [None] * morning_slots)
+    afternoon = list(existing_afternoon or [None] * afternoon_slots)
+    morning = (morning + [None] * morning_slots)[:morning_slots]
+    afternoon = (afternoon + [None] * afternoon_slots)[:afternoon_slots]
+
+    # Preserve manual assignments; they count as already used for the day.
+    assigned_to_shift = {}
+    for shift, values in (("morning", morning), ("afternoon", afternoon)):
+        for idx, staff_id in enumerate(values):
+            if staff_id is not None:
+                assigned_to_shift.setdefault(staff_id, (shift, idx))
+
+    slots = []
+    for shift, values in (("morning", morning), ("afternoon", afternoon)):
+        for idx, staff_id in enumerate(values):
+            if staff_id is None:
+                slots.append((shift, idx))
+
+    candidates_by_slot = {}
+    staff_by_id = {s.id: s for s in staff_list}
+    for slot in slots:
+        shift, _ = slot
+        eligible = []
+        for staff in staff_list:
+            if staff.id in assigned_to_shift:
+                continue
+            av = availability_map.get((staff.id, date_str))
+            if _eligible_for_shift(staff, date_str, shift, av):
+                priority = _staff_priority(staff, date_str, shift, av,
+                                            monthly_opportunities, monthly_assignments)
+                eligible.append((priority, staff.id))
+        eligible.sort(key=lambda item: (-item[0], item[1]))
+        candidates_by_slot[slot] = eligible
+
+    # Maximum-cardinality bipartite matching. Slots with the fewest eligible
+    # people are attempted first, preventing flexible staff from consuming
+    # the only candidate for a restricted shift.
+    slot_match = {}
+    staff_match = {}
+
+    def place(slot, seen_staff):
+        for _, staff_id in candidates_by_slot[slot]:
+            if staff_id in seen_staff:
+                continue
+            seen_staff.add(staff_id)
+            previous_slot = staff_match.get(staff_id)
+            if previous_slot is None or place(previous_slot, seen_staff):
+                staff_match[staff_id] = slot
+                slot_match[slot] = staff_id
+                return True
+        return False
+
+    ordered_slots = sorted(
+        slots,
+        key=lambda slot: (len(candidates_by_slot[slot]),
+                          0 if slot[0] == "morning" else 1, slot[1]),
+    )
+    for slot in ordered_slots:
+        place(slot, set())
+
+    for slot, staff_id in slot_match.items():
+        shift, idx = slot
+        (morning if shift == "morning" else afternoon)[idx] = staff_id
+        assigned_to_shift[staff_id] = slot
+
+    # Only after all possible distinct assignments have been made, allow a
+    # person already working the opposite shift to cover a remaining slot.
+    # Never duplicate someone within the same shift.
+    for shift, values, other_values in (
+        ("morning", morning, afternoon),
+        ("afternoon", afternoon, morning),
+    ):
+        for idx, current in enumerate(values):
+            if current is not None:
+                continue
+            doubles = []
+            for staff_id in set(other_values):
+                if staff_id is None or staff_id in values:
+                    continue
+                staff = staff_by_id.get(staff_id)
+                if not staff:
+                    continue
+                av = availability_map.get((staff_id, date_str))
+                if _eligible_for_shift(staff, date_str, shift, av):
+                    priority = _staff_priority(staff, date_str, shift, av,
+                                               monthly_opportunities, monthly_assignments)
+                    doubles.append((priority, staff_id))
+            if doubles:
+                doubles.sort(key=lambda item: (-item[0], item[1]))
+                values[idx] = doubles[0][1]
+
+    # Count each occupied shift slot so a double contributes twice to the
+    # monthly workload and is less likely to become a repeated default.
+    for staff_id in morning + afternoon:
+        if staff_id is not None:
+            monthly_assignments[staff_id] = monthly_assignments.get(staff_id, 0) + 1
+
+    return morning, afternoon
+
+
 def generate_month_schedule(
     year: int,
     month: int,
@@ -81,382 +260,42 @@ def generate_month_schedule(
     use_three_morning: Optional[bool] = None,
     use_three_afternoon: Optional[bool] = None,
 ):
-    """
-    Full barn-accurate scheduler with:
-    - essential_day override
-    - essential_month
-    - UM/UE/UA/OFF hard constraints
-    - AM/AE soft preferences
-    - AA hard-available priority rules
-    - fixed schedule
-    - weekday flags
-    - manager/assistant fallback
-    - double-shift last resort
-    """
-
-    morning_three = seasonal_third_slot if use_three_morning is None else bool(use_three_morning)
-    afternoon_three = seasonal_third_slot if use_three_afternoon is None else bool(use_three_afternoon)
-
-    morning_slots = 3 if morning_three else 2
-    afternoon_slots = 3 if afternoon_three else 2
+    """Generate the month, maximizing eligible coverage and limiting doubles."""
+    morning_slots = 3 if (seasonal_third_slot if use_three_morning is None else bool(use_three_morning)) else 2
+    afternoon_slots = 3 if (seasonal_third_slot if use_three_afternoon is None else bool(use_three_afternoon)) else 2
 
     staff_list = load_staff_models()
     availability_map = _build_availability_map(year, month)
     days = get_days_in_month(year, month)
+    monthly_assignments = {s.id: 0 for s in staff_list}
+    monthly_opportunities = {s.id: 0 for s in staff_list}
 
-    schedule_rows = []
+    for date_str in days:
+        for staff in staff_list:
+            av = availability_map.get((staff.id, date_str))
+            for shift in ("morning", "afternoon"):
+                if _eligible_for_shift(staff, date_str, shift, av):
+                    monthly_opportunities[staff.id] += 1
+
     warnings: List[str] = []
-
-    # ------------------------------------------------------------
-    # SCORING MODEL
-    # ------------------------------------------------------------
-
-    def base_score_for_staff(s: Staff, date: str, shift: str, av: Optional[Availability]) -> int:
-        """
-        Combine:
-        - availability preference
-        - position (manager > assistant > staff)
-        - Erica/Amy fallback priority
-        """
-        score = 0
-
-        # Soft preference score
-        if av:
-            score += av.preference_score(shift)
-        else:
-            # No availability record → derive from weekday flags
-            from datetime import datetime
-            dow_name = datetime.fromisoformat(date).strftime("%A").lower()
-            if getattr(s, dow_name, False):
-                score += 2
-            if shift == "morning" and s.fixed_morning:
-                score += 2
-            if shift == "afternoon" and s.fixed_afternoon:
-                score += 2
-
-        # Position bonus
-        if s.position == 0:  # Manager
-            score += 2
-        elif s.position == 1:  # Assistant
-            score += 1
-
-        # Erica (id=9) primary fallback
-        if s.id == 9:
-            score += 3
-        # Amy (id=2) secondary fallback
-        elif s.id == 2:
-            score += 2
-
-        return score
-
-    # ------------------------------------------------------------
-    # CHOOSE CANDIDATES FOR A SHIFT
-    # ------------------------------------------------------------
-
-    def choose_candidates(
-        candidates: List[Staff],
-        date: str,
-        shift: str,
-        already_assigned: set,
-        slots: int,
-    ) -> List[int]:
-        """
-        Select staff for a shift based on:
-        - essential_day
-        - essential_month
-        - required_shift
-        - hard constraints
-        - soft preferences
-        - AA priority rules
-        """
-        avail_candidates = []
-
-        for s in candidates:
-            if not s.active:
-                continue
-
-            av = availability_map.get((s.id, date))
-
-            # Hard unavailable
-            if av and av.is_hard_unavailable(shift):
-                continue
-
-            # Required shift (essential overrides)
-            if av and av.required_shift() is not None:
-                req = av.required_shift()
-                if req == "any":
-                    pass
-                elif req != shift:
-                    continue
-
-            # Essential-day override
-            if av and av.essential_day:
-                # Essential-day staff MUST be used
-                avail_candidates.append((9999, s))
-                continue
-
-            # Essential-month
-            if s.essential_month:
-                # Essential-month staff get high priority
-                avail_candidates.append((5000, s))
-                continue
-
-            # AA priority rules
-            if av and av.code.upper() == "AA":
-                # Hard available, but lower than essential
-                avail_candidates.append((3000, s))
-                continue
-
-            # Soft preference scoring
-            score = base_score_for_staff(s, date, shift, av)
-            avail_candidates.append((score, s))
-
-        # Sort by score descending
-        avail_candidates.sort(key=lambda x: (-x[0], x[1].id))
-
-        chosen = []
-        for score, s in avail_candidates:
-            if len(chosen) >= slots:
-                break
-            if s.id in already_assigned:
-                continue
-            chosen.append(s.id)
-
-        return chosen
-
-    # ------------------------------------------------------------
-    # DOUBLE-SHIFT FALLBACK (last resort)
-    # ------------------------------------------------------------
-
-    def fill_allow_reuse(current_list: List[int], date: str, shift: str, slots_left: int) -> List[int]:
-        if slots_left <= 0:
-            return []
-
-        reuse_candidates = [s for s in staff_list if s.active]
-
-        avail_candidates = []
-        for s in reuse_candidates:
-            av = availability_map.get((s.id, date))
-
-            # Hard unavailable
-            if av and av.is_hard_unavailable(shift):
-                continue
-
-            # Required shift
-            if av and av.required_shift() is not None:
-                req = av.required_shift()
-                if req != "any" and req != shift:
-                    continue
-
-            # Essential-day staff cannot be reused
-            if av and av.essential_day:
-                continue
-
-            # Essential-month staff cannot be reused
-            if s.essential_month:
-                continue
-
-            score = base_score_for_staff(s, date, shift, av)
-            avail_candidates.append((score, s))
-
-        avail_candidates.sort(key=lambda x: (-x[0], x[1].id))
-
-        chosen_ids = []
-        for score, s in avail_candidates:
-            if len(chosen_ids) >= slots_left:
-                break
-            if s.id in current_list:
-                continue
-            chosen_ids.append(s.id)
-
-        return chosen_ids
-
-    # ------------------------------------------------------------
-    # MAIN LOOP — PER DAY
-    # ------------------------------------------------------------
-
-    for date in days:
-        assigned_ids = set()
-        m_assigned: List[int] = []
-        a_assigned: List[int] = []
-
-        # ------------------------------------------------------------
-        # 1) Essential-day staff first
-        # ------------------------------------------------------------
-        for s in staff_list:
-            av = availability_map.get((s.id, date))
-            if av and av.essential_day:
-                req = av.required_shift()
-                if req == "morning":
-                    if len(m_assigned) < morning_slots:
-                        m_assigned.append(s.id)
-                        assigned_ids.add(s.id)
-                elif req == "afternoon":
-                    if len(a_assigned) < afternoon_slots:
-                        a_assigned.append(s.id)
-                        assigned_ids.add(s.id)
-                elif req == "any":
-                    # Place in morning first
-                    if len(m_assigned) < morning_slots:
-                        m_assigned.append(s.id)
-                        assigned_ids.add(s.id)
-                    elif len(a_assigned) < afternoon_slots:
-                        a_assigned.append(s.id)
-                        assigned_ids.add(s.id)
-
-        # ------------------------------------------------------------
-        # 2) Essential-month staff next
-        # ------------------------------------------------------------
-        for s in staff_list:
-            if s.id in assigned_ids:
-                continue
-            if not s.essential_month:
-                continue
-
-            av = availability_map.get((s.id, date))
-
-            # If we have an availability row, use its required_shift logic
-            if av:
-                req = av.required_shift()
-
-                # UA/OFF → truly unavailable, even if essential
-                if av.code.upper() in ("UA", "OFF"):
-                    continue
-
-                if req == "morning":
-                    if len(m_assigned) < morning_slots:
-                        m_assigned.append(s.id)
-                        assigned_ids.add(s.id)
-                    continue
-                elif req == "afternoon":
-                    if len(a_assigned) < afternoon_slots:
-                        a_assigned.append(s.id)
-                        assigned_ids.add(s.id)
-                    continue
-                elif req == "any":
-                    if len(m_assigned) < morning_slots:
-                        m_assigned.append(s.id)
-                        assigned_ids.add(s.id)
-                    elif len(a_assigned) < afternoon_slots:
-                        a_assigned.append(s.id)
-                        assigned_ids.add(s.id)
-                    continue
-
-            # If no availability row, treat as "any" based on weekday flags
-            from datetime import datetime
-            d = datetime.fromisoformat(date)
-            dow_name = d.strftime("%A").lower()
-
-            # Only place them if their weekday flag says they can work
-            if not getattr(s, dow_name, False):
-                continue
-
-            # Respect fixed_morning/fixed_afternoon if set
-            if s.morning_only:
-                if len(m_assigned) < morning_slots:
-                    m_assigned.append(s.id)
-                    assigned_ids.add(s.id)
-                continue
-            if s.afternoon_only:
-                if len(a_assigned) < afternoon_slots:
-                    a_assigned.append(s.id)
-                    assigned_ids.add(s.id)
-                continue
-
-            # Otherwise, place in morning first, then afternoon
-            if len(m_assigned) < morning_slots:
-                m_assigned.append(s.id)
-                assigned_ids.add(s.id)
-            elif len(a_assigned) < afternoon_slots:
-                a_assigned.append(s.id)
-                assigned_ids.add(s.id)
-
-        # ------------------------------------------------------------
-        # 3) Fixed schedule staff
-        # ------------------------------------------------------------
-        for shift_name, assigned_list, slots in [
-            ("morning", m_assigned, morning_slots),
-            ("afternoon", a_assigned, afternoon_slots),
-        ]:
-            for s in staff_list:
-                if s.id in assigned_ids:
-                    continue
-                if staff_matches_fixed_rule(s, date, shift_name):
-                    if len(assigned_list) < slots:
-                        assigned_list.append(s.id)
-                        assigned_ids.add(s.id)
-
-        # ------------------------------------------------------------
-        # 4) Fill remaining morning slots
-        # ------------------------------------------------------------
-        if len(m_assigned) < morning_slots:
-            remaining = [s for s in staff_list if s.id not in assigned_ids]
-            chosen = choose_candidates(
-                remaining,
-                date,
-                "morning",
-                assigned_ids,
-                morning_slots - len(m_assigned),
-            )
-            for sid in chosen:
-                m_assigned.append(sid)
-                assigned_ids.add(sid)
-
-        # ------------------------------------------------------------
-        # 5) Fill remaining afternoon slots
-        # ------------------------------------------------------------
-        if len(a_assigned) < afternoon_slots:
-            remaining = [s for s in staff_list if s.id not in assigned_ids]
-            chosen = choose_candidates(
-                remaining,
-                date,
-                "afternoon",
-                assigned_ids,
-                afternoon_slots - len(a_assigned),
-            )
-            for sid in chosen:
-                a_assigned.append(sid)
-                assigned_ids.add(sid)
-
-        # ------------------------------------------------------------
-        # 6) Double-shift fallback (last resort)
-        # ------------------------------------------------------------
-        if len(m_assigned) < morning_slots:
-            extra = fill_allow_reuse(m_assigned, date, "morning", morning_slots - len(m_assigned))
-            for sid in extra:
-                m_assigned.append(sid)
-
-        if len(a_assigned) < afternoon_slots:
-            extra = fill_allow_reuse(a_assigned, date, "afternoon", afternoon_slots - len(a_assigned))
-            for sid in extra:
-                a_assigned.append(sid)
-
-        # ------------------------------------------------------------
-        # 7) Save schedule
-        # ------------------------------------------------------------
+    for date_str in days:
+        morning, afternoon = _allocate_day(
+            date_str, staff_list, availability_map,
+            morning_slots, afternoon_slots,
+            monthly_opportunities, monthly_assignments,
+        )
+        # database.save_schedule's positional order is M1, M2, A1, A2, M3, A3.
+        m = morning + [None] * (3 - len(morning))
+        a = afternoon + [None] * (3 - len(afternoon))
         try:
-            sig = inspect.signature(save_schedule)
-            params = sig.parameters
-            if len(params) >= 7:
-                m_slots = m_assigned + [None] * max(0, 3 - len(m_assigned))
-                a_slots = a_assigned + [None] * max(0, 3 - len(a_assigned))
-                save_schedule(date, *(m_slots[0:3] + a_slots[0:3]))
-            else:
-                save_schedule(date, m_assigned, a_assigned)
-        except Exception:
-            warnings.append(f"Could not save schedule for {date}")
-
-        schedule_rows.append({"date": date, "morning": m_assigned, "afternoon": a_assigned})
-
-    # ------------------------------------------------------------
-    # Return final schedule
-    # ------------------------------------------------------------
+            save_schedule(date_str, m[0], m[1], a[0], a[1], m[2], a[2])
+        except Exception as exc:
+            warnings.append(f"Could not save schedule for {date_str}: {exc}")
 
     try:
-        persisted = load_schedule_for_month(year, month)
-        return persisted, warnings
+        return load_schedule_for_month(year, month), warnings
     except Exception:
-        return schedule_rows, warnings
+        return [], warnings
 
 
 # ============================================================
@@ -464,217 +303,34 @@ def generate_month_schedule(
 # ============================================================
 
 def fill_openings(existing_assignments, year, month):
-    """
-    existing_assignments = {
-        "2026-07-14": {
-            "morning": [id1, id2, None],
-            "afternoon": [id1, None, None]
-        }
-    }
-
-    Only fill empty slots using availability rules.
-    Manual selections are preserved.
-    """
-
-    # Load staff + availability
+    """Fill blank manual slots, preserving existing selections and using doubles only as a last resort."""
     staff_list = load_staff_models()
     availability_map = _build_availability_map(year, month)
+    days = get_days_in_month(year, month)
+    monthly_assignments = {s.id: 0 for s in staff_list}
+    monthly_opportunities = {s.id: 0 for s in staff_list}
 
-    # Build a quick lookup: staff_id -> Staff object
-    staff_by_id = {s.id: s for s in staff_list}
+    for date_str in days:
+        for staff in staff_list:
+            av = availability_map.get((staff.id, date_str))
+            for shift in ("morning", "afternoon"):
+                if _eligible_for_shift(staff, date_str, shift, av):
+                    monthly_opportunities[staff.id] += 1
 
-    # Helper: choose candidates using same logic as full scheduler
-    def choose_candidates_local(date_str, shift, already_assigned, slots_needed):
-        candidates = []
-
-        for s in staff_list:
-            if not s.active:
-                continue
-            if s.id in already_assigned:
-                continue
-
-            av = availability_map.get((s.id, date_str))
-
-            # Hard unavailable
-            if av and av.is_hard_unavailable(shift):
-                continue
-
-            # Required shift (essential overrides)
-            if av and av.required_shift() is not None:
-                req = av.required_shift()
-                if req != "any" and req != shift:
-                    continue
-
-            # Essential-day override
-            if av and av.essential_day:
-                candidates.append((9999, s))
-                continue
-
-            # Essential-month
-            if s.essential_month:
-                candidates.append((5000, s))
-                continue
-
-            # AA priority
-            if av and av.code.upper() == "AA":
-                candidates.append((3000, s))
-                continue
-
-            # Soft preference scoring
-            score = 0
-            if av:
-                score += av.preference_score(shift)
-            else:
-                # No availability row → use weekday flags
-                from datetime import datetime
-                dow = datetime.fromisoformat(date_str).strftime("%A").lower()
-                if getattr(s, dow, False):
-                    score += 2
-                if shift == "morning" and s.fixed_morning:
-                    score += 2
-                if shift == "afternoon" and s.fixed_afternoon:
-                    score += 2
-
-            # Position bonus
-            if s.position == 0:  # Manager
-                score += 2
-            elif s.position == 1:  # Assistant
-                score += 1
-
-            # Erica fallback
-            if s.id == 9:
-                score += 3
-            # Amy fallback
-            elif s.id == 2:
-                score += 2
-
-            candidates.append((score, s))
-
-        # Sort by score descending
-        candidates.sort(key=lambda x: (-x[0], x[1].id))
-
-        chosen = []
-        for score, s in candidates:
-            if len(chosen) >= slots_needed:
-                break
-            chosen.append(s.id)
-
-        return chosen
-
-    # Double-shift fallback (last resort)
-    def fallback_reuse(date_str, shift, already_assigned, slots_needed):
-        reuse_candidates = []
-
-        for s in staff_list:
-            if not s.active:
-                continue
-
-            av = availability_map.get((s.id, date_str))
-
-            # Hard unavailable
-            if av and av.is_hard_unavailable(shift):
-                continue
-
-            # Required shift
-            if av and av.required_shift() is not None:
-                req = av.required_shift()
-                if req != "any" and req != shift:
-                    continue
-
-            # Essential-day cannot be reused
-            if av and av.essential_day:
-                continue
-
-            # Essential-month cannot be reused
-            if s.essential_month:
-                continue
-
-            # Score
-            score = 0
-            if av:
-                score += av.preference_score(shift)
-            else:
-                from datetime import datetime
-                dow = datetime.fromisoformat(date_str).strftime("%A").lower()
-                if getattr(s, dow, False):
-                    score += 2
-
-            if s.position == 0:
-                score += 2
-            elif s.position == 1:
-                score += 1
-
-            if s.id == 9:
-                score += 3
-            elif s.id == 2:
-                score += 2
-
-            reuse_candidates.append((score, s))
-
-        reuse_candidates.sort(key=lambda x: (-x[0], x[1].id))
-
-        chosen = []
-        for score, s in reuse_candidates:
-            if len(chosen) >= slots_needed:
-                break
-            if s.id in already_assigned:
-                continue
-            chosen.append(s.id)
-
-        return chosen
-
-    # ------------------------------------------------------------
-    # MAIN LOOP — fill only empty slots
-    # ------------------------------------------------------------
     filled = {}
-
     for date_str, shifts in existing_assignments.items():
-        morning = shifts["morning"][:]  # copy
-        afternoon = shifts["afternoon"][:]
-
-        assigned_ids = set([sid for sid in morning + afternoon if sid is not None])
-
-        # Determine how many slots exist (2 or 3)
+        morning = list(shifts.get("morning", []))
+        afternoon = list(shifts.get("afternoon", []))
+        # Preserve the number of slots represented by the manual page.
         morning_slots = len(morning)
         afternoon_slots = len(afternoon)
-
-        # ------------------------------------------------------------
-        # Fill morning
-        # ------------------------------------------------------------
-        empty_morning = [i for i, sid in enumerate(morning) if sid is None]
-        if empty_morning:
-            needed = len(empty_morning)
-            chosen = choose_candidates_local(date_str, "morning", assigned_ids, needed)
-
-            # If not enough candidates, fallback reuse
-            if len(chosen) < needed:
-                extra = fallback_reuse(date_str, "morning", assigned_ids, needed - len(chosen))
-                chosen.extend(extra)
-
-            # Fill the empty slots
-            for idx, sid in zip(empty_morning, chosen):
-                morning[idx] = sid
-                assigned_ids.add(sid)
-
-        # ------------------------------------------------------------
-        # Fill afternoon
-        # ------------------------------------------------------------
-        empty_afternoon = [i for i, sid in enumerate(afternoon) if sid is None]
-        if empty_afternoon:
-            needed = len(empty_afternoon)
-            chosen = choose_candidates_local(date_str, "afternoon", assigned_ids, needed)
-
-            if len(chosen) < needed:
-                extra = fallback_reuse(date_str, "afternoon", assigned_ids, needed - len(chosen))
-                chosen.extend(extra)
-
-            for idx, sid in zip(empty_afternoon, chosen):
-                afternoon[idx] = sid
-                assigned_ids.add(sid)
-
-        filled[date_str] = {
-            "morning": morning,
-            "afternoon": afternoon,
-        }
-
+        morning, afternoon = _allocate_day(
+            date_str, staff_list, availability_map,
+            morning_slots, afternoon_slots,
+            monthly_opportunities, monthly_assignments,
+            existing_morning=morning,
+            existing_afternoon=afternoon,
+        )
+        filled[date_str] = {"morning": morning, "afternoon": afternoon}
     return filled
+

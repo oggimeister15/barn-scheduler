@@ -549,14 +549,12 @@ class StaffPage:
 # ============================================================
 
 class AvailabilityPage:
-    CYCLE_ORDER = ["AM", "AE", "AA", "UM", "UE", "UA", "OFF"]
+    CYCLE_ORDER = ["AM", "AE", "AA", "UA", "OFF"]
 
     COLOR_MAP = {
         "AM": "#FFF7CC",
         "AE": "#FFE0B2",
         "AA": "#DFFFD6",
-        "UM": "#D6E8FF",
-        "UE": "#E6D6FF",
         "UA": "#E0E0E0",
         "OFF": "#BDBDBD",
         "": "#FFFFFF",
@@ -750,6 +748,9 @@ class AvailabilityPage:
                 key = (staff.id, date_str)
                 if key in avail_map:
                     code, essential_day = avail_map[key]
+                    # Legacy U-codes remain readable, but the UI now uses
+                    # the equivalent A-codes to make availability clearer.
+                    code = {"UE": "AM", "UM": "AE"}.get(str(code).upper(), str(code).upper())
                 else:
                     code = self._default_code_for_staff_on_date(staff, year, month, day)
                     essential_day = False
@@ -979,28 +980,48 @@ class ManualPage:
     def _build_morning_options(self, date_str):
         options = ["", "None"]
         for staff in self.staff_list:
-            code = self.availability_map.get((staff.id, date_str), "AA")
-            if code in ("UA", "OFF", "UM"):
+            code = self.availability_map.get((staff.id, date_str))
+            if code is None:
+                from datetime import datetime
+                weekday = datetime.fromisoformat(date_str).strftime("%A").lower()
+                if not getattr(staff, weekday, False):
+                    code = "UA"
+                elif staff.morning_only:
+                    code = "AM"
+                elif staff.afternoon_only:
+                    code = "AE"
+                else:
+                    code = "AA"
+            code = {"UE": "AM", "UM": "AE"}.get(str(code).upper(), str(code).upper())
+            if code in ("UA", "OFF", "AE"):
                 continue
             label = staff.name
             if code == "AM":
-                label += " (Morning Preferred)"
-            elif code == "AE":
-                label += " (Afternoon Preferred)"
+                label += " (Morning Only)"
             options.append(label)
         return options
 
     def _build_afternoon_options(self, date_str):
         options = ["", "None"]
         for staff in self.staff_list:
-            code = self.availability_map.get((staff.id, date_str), "AA")
-            if code in ("UA", "OFF", "UE"):
+            code = self.availability_map.get((staff.id, date_str))
+            if code is None:
+                from datetime import datetime
+                weekday = datetime.fromisoformat(date_str).strftime("%A").lower()
+                if not getattr(staff, weekday, False):
+                    code = "UA"
+                elif staff.morning_only:
+                    code = "AM"
+                elif staff.afternoon_only:
+                    code = "AE"
+                else:
+                    code = "AA"
+            code = {"UE": "AM", "UM": "AE"}.get(str(code).upper(), str(code).upper())
+            if code in ("UA", "OFF", "AM"):
                 continue
             label = staff.name
-            if code == "AM":
-                label += " (Morning Preferred)"
-            elif code == "AE":
-                label += " (Afternoon Preferred)"
+            if code == "AE":
+                label += " (Afternoon Only)"
             options.append(label)
         return options
 
@@ -1099,30 +1120,10 @@ class ManualPage:
     # Fill empty slots using scheduler.fill_openings()
     # ------------------------------------------------------------
     def fill_schedule(self):
-        """
-        ManualPage fill logic with barn-accurate priority and strict monthly AA balancing:
-
-        Priority:
-        1) Essential personnel (essential_day / essential_month)
-        2) UM/UE hard constraints
-        3) AM/AE hybrid hard/soft preference
-        4) AA gap-fillers with monthly balancing
-        5) Fixed schedule (outside essential)
-        6) Position priority (Manager > Assistant > Staff)
-
-        Third slots:
-        - Morning and afternoon toggles are independent
-        - Third slot is optional
-        - Never mirrored across shifts
-        """
+        """Fill enabled blank slots, maximize distinct coverage, and double only as a last resort."""
         from tkinter import messagebox
-        from datetime import datetime
-        from database import get_all_staff, get_availability_for_month
-        from models import Staff, Availability
+        from scheduler import fill_openings
 
-        # -----------------------------
-        # Parse year/month
-        # -----------------------------
         try:
             year = int(self.year_var.get())
             month = int(self.month_var.get())
@@ -1130,361 +1131,51 @@ class ManualPage:
             messagebox.showerror("Invalid input", "Year and month must be integers.")
             return
 
-        # -----------------------------
-        # Load staff + availability
-        # -----------------------------
-        staff_rows = get_all_staff()
-        staff_list = [Staff.from_row(row) for row in staff_rows]
-        staff_by_id = {s.id: s for s in staff_list}
-
-        raw_avail = get_availability_for_month(year, month)
-        avail_map = {}
-        for sid, d, code, essential_day in raw_avail:
-            avail_map[(int(sid), d)] = Availability(
-                staff_id=int(sid),
-                date=d,
-                code=code,
-                essential_day=bool(essential_day),
-            )
-
-        # -----------------------------
-        # Helpers
-        # -----------------------------
-        def staff_matches_fixed_rule(staff: Staff, date_str: str, shift: str) -> bool:
-            if not staff.active:
-                return False
-            if not staff.fixed_schedule:
-                return False
-
-            d = datetime.fromisoformat(date_str)
-            dow = d.strftime("%A").lower()
-            if not getattr(staff, dow, False):
-                return False
-
-            if shift == "morning" and staff.afternoon_only:
-                return False
-            if shift == "afternoon" and staff.morning_only:
-                return False
-
-            return True
-
-        def can_work(staff: Staff, date_str: str, shift: str) -> bool:
-            if not staff.active:
-                return False
-
-            av = avail_map.get((staff.id, date_str))
-
-            # Hard unavailable
-            if av and av.is_hard_unavailable(shift):
-                return False
-
-            # Required shift (UM/UE/AM/AE)
-            if av:
-                req = av.required_shift()
-                if req == "morning" and shift != "morning":
-                    return False
-                if req == "afternoon" and shift != "afternoon":
-                    return False
-                if req is None and av.code.upper() in ("UA", "OFF"):
-                    return False
-
-            # Staff-level restrictions
-            if shift == "morning" and staff.afternoon_only:
-                return False
-            if shift == "afternoon" and staff.morning_only:
-                return False
-
-            return True
-
-        def is_aa_for_date(staff: Staff, date_str: str) -> bool:
-            av = avail_map.get((staff.id, date_str))
-            return bool(av and av.code.upper() == "AA")
-
-        def position_score(staff: Staff) -> int:
-            # Manager (2) > Assistant (1) > Staff (0)
-            # In DB: position 0=Manager, 1=Assistant, 2=Staff
-            if staff.position == 0:
-                return 3
-            if staff.position == 1:
-                return 2
-            return 1
-
-        # -----------------------------
-        # Build initial assignments from UI
-        # -----------------------------
         existing_assignments = {}
         for cell in self.day_cells.values():
             date_str = cell["date"]
             if not date_str:
                 continue
 
-            m_ids = [self._label_to_staff_id(var.get()) for var in cell["m_vars"]]
-            a_ids = [self._label_to_staff_id(var.get()) for var in cell["a_vars"]]
-
-            # Respect independent third-slot toggles
-            if not self.use_three_morning_var.get():
-                m_ids[2] = None
-            if not self.use_three_afternoon_var.get():
-                a_ids[2] = None
+            morning = [self._label_to_staff_id(var.get()) for var in cell["m_vars"][:2]]
+            afternoon = [self._label_to_staff_id(var.get()) for var in cell["a_vars"][:2]]
+            if self.use_three_morning_var.get():
+                morning.append(self._label_to_staff_id(cell["m_vars"][2].get()))
+            if self.use_three_afternoon_var.get():
+                afternoon.append(self._label_to_staff_id(cell["a_vars"][2].get()))
 
             existing_assignments[date_str] = {
-                "morning": m_ids,
-                "afternoon": a_ids,
-            }
-
-        # -----------------------------
-        # AA utilization (monthly)
-        # -----------------------------
-        aa_usage = {s.id: 0 for s in staff_list}
-
-        # Count existing assignments as utilization
-        for date_str, shifts in existing_assignments.items():
-            for sid in shifts["morning"] + shifts["afternoon"]:
-                if sid is None:
-                    continue
-                aa_usage[sid] += 1
-
-        # -----------------------------
-        # Main fill loop
-        # -----------------------------
-        filled = {}
-
-        for date_str, shifts in existing_assignments.items():
-            morning = shifts["morning"][:]
-            afternoon = shifts["afternoon"][:]
-
-            morning_slots = len(morning)
-            afternoon_slots = len(afternoon)
-
-            assigned_ids = set([sid for sid in morning + afternoon if sid is not None])
-
-            # -------------------------
-            # 1) Essential personnel (absolute precedence)
-            # -------------------------
-            for s in staff_list:
-                av = avail_map.get((s.id, date_str))
-                if not av:
-                    continue
-
-                if av.essential_day or s.essential_month:
-                    req = av.required_shift()
-                    if req == "morning":
-                        for i in range(morning_slots):
-                            if morning[i] is None:
-                                morning[i] = s.id
-                                assigned_ids.add(s.id)
-                                aa_usage[s.id] += 1
-                                break
-                    elif req == "afternoon":
-                        for i in range(afternoon_slots):
-                            if afternoon[i] is None:
-                                afternoon[i] = s.id
-                                assigned_ids.add(s.id)
-                                aa_usage[s.id] += 1
-                                break
-                    elif req == "any":
-                        placed = False
-                        for i in range(morning_slots):
-                            if morning[i] is None:
-                                morning[i] = s.id
-                                assigned_ids.add(s.id)
-                                aa_usage[s.id] += 1
-                                placed = True
-                                break
-                        if not placed:
-                            for i in range(afternoon_slots):
-                                if afternoon[i] is None:
-                                    afternoon[i] = s.id
-                                    assigned_ids.add(s.id)
-                                    aa_usage[s.id] += 1
-                                    break
-
-            # -------------------------
-            # 2) Fixed schedule staff (outside essential)
-            # -------------------------
-            for shift_name, slots, arr in [
-                ("morning", morning_slots, morning),
-                ("afternoon", afternoon_slots, afternoon),
-            ]:
-                for s in staff_list:
-                    if s.id in assigned_ids:
-                        continue
-                    if staff_matches_fixed_rule(s, date_str, shift_name):
-                        for i in range(slots):
-                            if arr[i] is None:
-                                arr[i] = s.id
-                                assigned_ids.add(s.id)
-                                aa_usage[s.id] += 1
-                                break
-
-            # -------------------------
-            # 3) UM/UE hard constraints
-            # -------------------------
-            for s in staff_list:
-                if s.id in assigned_ids:
-                    continue
-                av = avail_map.get((s.id, date_str))
-                if not av:
-                    continue
-
-                req = av.required_shift()
-                if req == "morning":
-                    for i in range(morning_slots):
-                        if morning[i] is None and can_work(s, date_str, "morning"):
-                            morning[i] = s.id
-                            assigned_ids.add(s.id)
-                            aa_usage[s.id] += 1
-                            break
-                elif req == "afternoon":
-                    for i in range(afternoon_slots):
-                        if afternoon[i] is None and can_work(s, date_str, "afternoon"):
-                            afternoon[i] = s.id
-                            assigned_ids.add(s.id)
-                            aa_usage[s.id] += 1
-                            break
-
-            # -------------------------
-            # 4) AM/AE hybrid preference + AA balancing
-            # -------------------------
-
-            # Build pools AFTER essential/fixed/UM/UE
-            def build_pool(shift: str):
-                pool = []
-                for s in staff_list:
-                    if s.id in assigned_ids:
-                        continue
-                    if can_work(s, date_str, shift):
-                        pool.append(s)
-                return pool
-
-            afternoon_pool = build_pool("afternoon")
-            morning_pool = build_pool("morning")
-
-            # Coverage-critical sets
-            def coverage_critical(pool, slots, shift: str):
-                critical = set()
-                if len(pool) <= slots:
-                    critical = {s.id for s in pool}
-                else:
-                    for s in pool:
-                        av = avail_map.get((s.id, date_str))
-                        if not av:
-                            continue
-                        code = av.code.upper()
-                        if shift == "afternoon" and code in ("AE", "UM"):
-                            critical.add(s.id)
-                        if shift == "morning" and code in ("AM", "UE"):
-                            critical.add(s.id)
-                return critical
-
-            afternoon_critical = coverage_critical(afternoon_pool, afternoon_slots, "afternoon")
-            morning_critical = coverage_critical(morning_pool, morning_slots, "morning")
-
-            # Helper: choose best candidate for a slot
-            def choose_candidate(pool, shift: str, critical_ids: set):
-                # Sort by:
-                # 1) critical membership
-                # 2) AA usage (lower first)
-                # 3) position priority
-                # 4) staff id (stable)
-                scored = []
-                for s in pool:
-                    av = avail_map.get((s.id, date_str))
-                    code = av.code.upper() if av else "AA"
-                    is_critical = s.id in critical_ids
-                    is_aa = (code == "AA")
-                    scored.append((
-                        1 if is_critical else 0,
-                        -aa_usage.get(s.id, 0) if is_aa else 0,
-                        position_score(s),
-                        s.id,
-                        s,
-                    ))
-                if not scored:
-                    return None
-                scored.sort(reverse=True)
-                return scored[0][-1]
-
-            # Fill afternoon first
-            for i in range(afternoon_slots):
-                if afternoon[i] is not None:
-                    continue
-
-                # Try AM/AE/UM/UE/critical first
-                candidate = choose_candidate(afternoon_pool, "afternoon", afternoon_critical)
-                if candidate:
-                    afternoon[i] = candidate.id
-                    assigned_ids.add(candidate.id)
-                    aa_usage[candidate.id] += 1
-                    afternoon_pool = [s for s in afternoon_pool if s.id != candidate.id]
-
-            # Rebuild morning_pool AFTER afternoon fill
-            morning_pool = build_pool("morning")
-            morning_critical = coverage_critical(morning_pool, morning_slots, "morning")
-
-            # Fill morning next
-            for i in range(morning_slots):
-                if morning[i] is not None:
-                    continue
-
-                candidate = choose_candidate(morning_pool, "morning", morning_critical)
-                if candidate:
-                    morning[i] = candidate.id
-                    assigned_ids.add(candidate.id)
-                    aa_usage[candidate.id] += 1
-                    morning_pool = [s for s in morning_pool if s.id != candidate.id]
-
-            filled[date_str] = {
                 "morning": morning,
                 "afternoon": afternoon,
             }
 
-        # -----------------------------
-        # Update dropdowns
-        # -----------------------------
+        filled = fill_openings(existing_assignments, year, month)
+
         for cell in self.day_cells.values():
             date_str = cell["date"]
             if not date_str or date_str not in filled:
                 continue
 
-            m_ids = filled[date_str]["morning"]
-            a_ids = filled[date_str]["afternoon"]
+            morning_ids = filled[date_str]["morning"]
+            afternoon_ids = filled[date_str]["afternoon"]
+            morning_ids = (morning_ids + [None, None, None])[:3]
+            afternoon_ids = (afternoon_ids + [None, None, None])[:3]
 
-            m_opts = self._build_morning_options(date_str)
-            a_opts = self._build_afternoon_options(date_str)
+            morning_labels = {}
+            afternoon_labels = {}
+            for label in self._build_morning_options(date_str):
+                staff_id = self._label_to_staff_id(label)
+                if staff_id is not None:
+                    morning_labels[staff_id] = label
+            for label in self._build_afternoon_options(date_str):
+                staff_id = self._label_to_staff_id(label)
+                if staff_id is not None:
+                    afternoon_labels[staff_id] = label
 
-            id_to_label_m = {}
-            id_to_label_a = {}
-
-            for label in m_opts:
-                sid = self._label_to_staff_id(label)
-                if sid is not None:
-                    id_to_label_m[sid] = label
-
-            for label in a_opts:
-                sid = self._label_to_staff_id(label)
-                if sid is not None:
-                    id_to_label_a[sid] = label
-
-            # Morning
-            for idx, (var, sid) in enumerate(zip(cell["m_vars"], m_ids)):
-                if sid is None:
-                    if idx == 2 and self.use_three_morning_var.get():
-                        var.set("None")
-                    continue
-                label = id_to_label_m.get(sid)
-                if label:
-                    var.set(label)
-
-            # Afternoon
-            for idx, (var, sid) in enumerate(zip(cell["a_vars"], a_ids)):
-                if sid is None:
-                    if idx == 2 and self.use_three_afternoon_var.get():
-                        var.set("None")
-                    continue
-                label = id_to_label_a.get(sid)
-                if label:
-                    var.set(label)
+            for var, staff_id in zip(cell["m_vars"], morning_ids):
+                var.set(morning_labels.get(staff_id, "None" if staff_id is None else ""))
+            for var, staff_id in zip(cell["a_vars"], afternoon_ids):
+                var.set(afternoon_labels.get(staff_id, "None" if staff_id is None else ""))
 
     # ------------------------------------------------------------
     # Save schedule to DB
@@ -1678,7 +1369,7 @@ class PrintableSchedulePage:
             tk.Label(grid, text=name, bg="#e9edf3", font=("Segoe UI", 9, "bold"),
                      relief="solid", bd=1).grid(row=0, column=col, sticky="nsew")
         schedule_map = {row[1]: row for row in schedule_rows}
-        weeks = calendar.monthcalendar(year, month)
+        weeks = calendar.Calendar(firstweekday=calendar.SUNDAY).monthdayscalendar(year, month)
         for r, week in enumerate(weeks, start=1):
             for c, day in enumerate(week):
                 cell = tk.Frame(grid, bg="#ffffff", relief="solid", bd=1)
@@ -1741,7 +1432,7 @@ class PrintableSchedulePage:
         grid_top = page_h - margin_top - title_h - weekday_h
         grid_bottom = margin_bottom
         grid_w = page_w - 2 * margin_x
-        weeks = calendar.monthcalendar(year, month)
+        weeks = calendar.Calendar(firstweekday=calendar.SUNDAY).monthdayscalendar(year, month)
         rows_count = len(weeks)
         cell_w = grid_w / 7
         cell_h = (grid_top - grid_bottom) / rows_count
